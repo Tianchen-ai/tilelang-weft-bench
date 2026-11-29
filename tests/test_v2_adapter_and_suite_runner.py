@@ -640,3 +640,257 @@ def test_non_amx_x86_skip_and_num_cpu_threads_forwarding(tmp_path: Path) -> None
         )
         assert proc.returncode == 0, f"CLI re-exec failed: {proc.stderr}\n{proc.stdout}"
         assert (cli_out / ".omp_shim" / "libomp.so.5").is_symlink()
+
+
+@pytest.mark.skipif(not _has_tilelang_v2(), reason="tilelang 2.0.0 runtime not installed")
+def test_all_split_cases_across_all_targets_validate_weft_call_bindings() -> None:
+    """Validate EVERY (SplitCase, target) pair in ALL_SPLIT_CASES against weft_bench.libraries.weft_call."""
+    import ast
+    from dataclasses import asdict, replace
+    import importlib
+    import inspect
+    import re
+
+    from compilerinfra import Compiler
+    from compilerinfra.measured import unpack
+    from weft_bench.adapters.persistent import persistent_inputs
+    from weft_bench.libraries import weft_call
+    from weft_bench.workloads import configured_workload
+    from weft_core import compiler as weft_compiler
+    from weft_core.cpu import target as weft_cpu_target
+    from weft_core.launcher import single_instance_abi
+    from weft_core.options import WeftOptions, X86Options
+    from weft_core.target import CPUTarget, target_capabilities
+
+    from tilelang_weft_bench.catalogs import target_names
+    from tilelang_weft_bench.catalogs.profiles import unified_binding
+    from tilelang_weft_bench.splits import ALL_SPLIT_CASES
+    from tilelang_weft_bench.v2_adapter import build_root_ir, resolve_tilelang_library
+
+    layout_meta = {
+        "AMXQ4_0Rows[16]": (32, 18, 16),
+        "AMXQ4_KRows[16]": (256, 148, 16),
+        "AMXQ6_KRows[16]": (256, 210, 16),
+    }
+
+    def fast_root_ir(comp: Compiler, source: str, symbol: str, constexprs: dict[str, object], threads: int) -> bytes:
+        mod_name = source.removeprefix("module:").replace("tilelang.weft.kernels.", "tilelang.kernels.")
+        mod = importlib.import_module(mod_name)
+        fn = getattr(mod, symbol)
+        raw = getattr(fn, "__wrapped__", fn)
+        sig = inspect.signature(raw)
+        kwargs = dict(constexprs)
+        if "num_cpu_threads" in sig.parameters and "num_cpu_threads" not in kwargs:
+            kwargs["num_cpu_threads"] = threads
+        elif "cpu_num_threads" in sig.parameters and "cpu_num_threads" not in kwargs:
+            kwargs["cpu_num_threads"] = threads
+        produced = raw(**kwargs)
+        if hasattr(produced, "prim_func") and hasattr(produced.prim_func, "to_payload"):
+            payload = produced.prim_func.to_payload()
+        elif hasattr(produced, "to_payload"):
+            payload = produced.to_payload()
+        else:
+            return build_root_ir(comp, source=source, symbol=symbol, constexprs=constexprs, num_cpu_threads=threads)
+        if isinstance(payload, dict):
+            payload["cpu_num_threads"] = threads
+        return comp.root_ir(payload)
+
+    def abi_from_root_ir(ir_bytes: bytes) -> dict[str, object]:
+        text = ir_bytes.decode("utf-8")
+        m_abi = re.search(r'abi_json\s*=\s*("(?:\\.|[^"\\])*")', text)
+        assert m_abi is not None, "Missing abi_json on tl_tile.program"
+        raw_abi = json.loads(ast.literal_eval(m_abi.group(1)))
+        slot_layouts: dict[int, str] = {}
+        for vm in re.finditer(
+            r'"tl_tile\.view_decl".*?layout_id\s*=\s*"([^"]+)".*?slot\s*=\s*(\d+)\s*:\s*i64',
+            text,
+        ):
+            slot_layouts[int(vm.group(2))] = vm.group(1)
+        dir_map = {"In": "read", "Out": "write", "InOut": "readwrite"}
+        args: list[dict[str, object]] = []
+        slot_idx = 0
+        for item in raw_abi:
+            if item.get("kind") == "implicit_dim":
+                continue
+            kind = str(item["kind"])
+            dtype = str(item.get("dtype", "f32"))
+            encoding = slot_layouts.get(slot_idx, f"dense.{dtype}")
+            slot_idx += 1
+            arg_entry: dict[str, object] = {
+                "name": item["name"],
+                "kind": kind,
+                "c_type": "void *" if kind in ("view", "pointer") else ("float" if dtype == "f32" else "int64_t"),
+                "dtype": dtype,
+                "encoding": encoding,
+                "shape": list(item.get("logical_shape") or item.get("shape") or []),
+                "strided": bool(item.get("strided", False)),
+                "access": dir_map.get(str(item.get("direction", "In")), "read"),
+            }
+            if encoding in layout_meta:
+                rec_el, st_bytes, il_rows = layout_meta[encoding]
+                arg_entry["record_elements"] = rec_el
+                arg_entry["storage_bytes"] = st_bytes
+                arg_entry["interleave_rows"] = il_rows
+            args.append(arg_entry)
+        return {"symbol": "jit_entry", "bindings": {}, "shape_parameters": [], "arguments": args}
+
+    base_comp = Compiler(str(resolve_tilelang_library()))
+    try:
+        rt_target = base_comp.runtime("weft", "binding.target").Target()
+        base_opts = dict(rt_target.options(rt_target.profile(1)))
+
+        # 1. Exhaustively validate EVERY (SplitCase, target) pair across ALL_SPLIT_CASES and all 11 targets.
+        abi_cache: dict[tuple[str, str, str], dict[str, object]] = {}
+        checked_pairs = 0
+        for target in target_names():
+            cat = target_catalog(target)
+            prof = get_target_profile(target)
+            for sc in ALL_SPLIT_CASES:
+                if sc.op not in cat["cases"]:
+                    continue
+                checked_pairs += 1
+                entry = unified_binding(sc.op, sc.shape, prof)
+                threads = int(entry.get("num_cpu_threads", 1))
+                key = (
+                    str(entry["source"]),
+                    str(entry["symbol"]),
+                    json.dumps(entry["constexprs"], sort_keys=True),
+                )
+                if key not in abi_cache:
+                    ir_bytes = fast_root_ir(
+                        base_comp,
+                        str(entry["source"]),
+                        str(entry["symbol"]),
+                        dict(entry["constexprs"]),
+                        threads,
+                    )
+                    abi_cache[key] = abi_from_root_ir(ir_bytes)
+                abi = abi_cache[key]
+                case = replace(get_operator(sc.op), shape=dict(sc.shape))
+                wl = configured_workload(case, {})
+                aliases = dict(entry.get("arguments") or {})
+                packed_bases = None
+                if entry.get("persistent_inputs"):
+                    _, _, packed_bases, _ = persistent_inputs(
+                        case,
+                        wl,
+                        abi,
+                        tuple(entry["persistent_inputs"]),
+                        aliases,
+                        dict(entry.get("persistent_providers", {})),
+                    )
+                weft_call("cimeas", case, wl, abi, aliases, packed_inputs=packed_bases)
+
+        assert checked_pairs == 605
+
+        # 2. End-to-end compile_measured + weft_core lower/emit/single_instance_abi + weft_call
+        #    on IME1, IME2, AMX, and prime-tail holdout/calibration shapes.
+        by_id = {sc.id: sc for sc in ALL_SPLIT_CASES}
+        e2e_checks = [
+            ("holdout_ime_centered_12x48x768", "x86-1t"),
+            ("holdout_ime_centered_12x48x768", "k1"),
+            ("holdout_ime_centered_12x48x768", "k1-4t"),
+            ("cal_ime_centered_4x16x4096", "x86-1t"),
+            ("cal_ime_centered_4x16x4096", "k1"),
+            ("holdout_ime2_i8_prefill_12x96x768", "k3-a100"),
+            ("holdout_ime2_i8_prefill_12x96x768", "k3-a100-8t"),
+            ("cal_ime2_i8_prefill_4x32x512", "k3-a100"),
+            ("holdout_q4_k_projection_prefill_19x257x1280", "x86-1t"),
+            ("holdout_affine_4111", "x86-1t"),
+            ("holdout_affine_4111", "sg2044"),
+        ]
+        for split_id, target in e2e_checks:
+            sc = by_id[split_id]
+            prof = get_target_profile(target)
+            entry = unified_binding(sc.op, sc.shape, prof)
+            threads = int(entry.get("num_cpu_threads", 1))
+            if prof.architecture == "x86_64":
+                cpu_target = weft_cpu_target("x86-amx" if sc.op.startswith("amx_") else "x86-avx2")
+            else:
+                t = weft_cpu_target(prof.calibration_profile)
+                mat = (
+                    "spacemit-ime1"
+                    if "spacemit-ime1" in prof.capabilities
+                    else ("spacemit-ime2" if "spacemit-ime2" in prof.capabilities else "none")
+                )
+                cpu_target = CPUTarget(
+                    t.backend, t.arch, t.march, t.abi, prof.vlen_bits, mat, t.data_cache
+                )
+            tcaps = target_capabilities(
+                cpu_target,
+                matrix_extension="none" if prof.architecture == "x86_64" else cpu_target.matrix_extension,
+            )
+            caps_obj = dict(tcaps.get("capabilities") or {})
+            vec_bits = int(cpu_target.vlen_bits or 256)
+            caps = set(prof.capabilities)
+            opts_dict = {
+                **base_opts,
+                "arch": prof.architecture,
+                "profile": prof.calibration_profile,
+                "calibration": prof.calibration_profile,
+                "vector_bits": vec_bits,
+                "vector_registers": int(
+                    caps_obj.get("vector_registers")
+                    or (32 if (prof.architecture == "riscv64" or vec_bits >= 512) else 16)
+                ),
+                "max_lmul_eighths": int(
+                    max(caps_obj.get("legal_lmul_eighths") or [64 if prof.architecture == "riscv64" else 8])
+                ),
+                "workers": prof.threads,
+                "spacemit-ime1": "spacemit-ime1" in caps,
+                "spacemit_ime1": "spacemit-ime1" in caps,
+                "ime1_cores_valid": "spacemit-ime1" in caps,
+                "spacemit-ime2": "spacemit-ime2" in caps,
+                "spacemit_ime2": "spacemit-ime2" in caps,
+                "amx_bf16": sc.op.startswith("amx_"),
+                "amx_int8": sc.op.startswith("amx_"),
+            }
+            with base_comp.derive({"exits": {"weft": {"options": opts_dict}}}) as derived:
+                ir_bytes = fast_root_ir(
+                    derived,
+                    str(entry["source"]),
+                    str(entry["symbol"]),
+                    dict(entry["constexprs"]),
+                    threads,
+                )
+                meas_bytes, _ = derived.compile_measured(ir_bytes, exit="weft")
+            _, payload = unpack(meas_bytes)
+            payload_doc = json.loads(payload.decode("utf-8"))
+            weftir_text = str(payload_doc.get("task.weftir") or payload_doc.get("task") or "")
+            option_cls = X86Options if cpu_target.arch == "x86_64" else WeftOptions
+            raw_opts = dict(payload_doc.get("weft_options") or {})
+            raw_opts.pop("meta", None)
+            raw_opts.setdefault("num_cpu_threads", threads)
+            if cpu_target.arch == "riscv64":
+                raw_opts["matrix_extension"] = cpu_target.matrix_extension
+            valid_keys = set(option_cls.__dataclass_fields__.keys())
+            opts = option_cls(**{k: v for k, v in raw_opts.items() if k in valid_keys})
+            try:
+                mod = weft_compiler.parse_module(weftir_text)
+                lowered, _ = weft_compiler.lower(mod, {**asdict(cpu_target), **asdict(opts)})
+            except weft_compiler.CompilationError:
+                if getattr(opts, "pipeline_depth", 1) > 1:
+                    opts = replace(opts, pipeline_depth=1)
+                    mod = weft_compiler.parse_module(weftir_text)
+                    lowered, _ = weft_compiler.lower(mod, {**asdict(cpu_target), **asdict(opts)})
+                else:
+                    raise
+            emitted = weft_compiler.emit(lowered)
+            emitted_abi = emitted["kernel"] if cpu_target.arch == "x86_64" else emitted["kernels"][0]
+            wc_abi = single_instance_abi(emitted_abi)
+            case = replace(get_operator(sc.op), shape=dict(sc.shape))
+            wl = configured_workload(case, {})
+            aliases = dict(entry.get("arguments") or payload_doc.get("arguments") or {})
+            packed_bases = None
+            if entry.get("persistent_inputs"):
+                _, _, packed_bases, _ = persistent_inputs(
+                    case,
+                    wl,
+                    wc_abi,
+                    tuple(entry["persistent_inputs"]),
+                    aliases,
+                    dict(entry.get("persistent_providers", {})),
+                )
+            weft_call("cimeas", case, wl, wc_abi, aliases, packed_inputs=packed_bases)
+    finally:
+        base_comp.close()

@@ -676,7 +676,7 @@ def unified_binding(
             "source": "module:tilelang.weft.kernels.matrix",
             "symbol": "ime",
             "constexprs": {
-                "M": shape["M"],
+                "M": tile_rows,
                 "N": shape["N"],
                 "K": shape["K"],
                 "generation": 1,
