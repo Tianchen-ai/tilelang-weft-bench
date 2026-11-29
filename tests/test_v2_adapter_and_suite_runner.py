@@ -443,6 +443,48 @@ def test_unpinned_build_affinity_expands_and_always_restores(tmp_path: Path) -> 
     assert active_affinity == {8}
 
 
+def test_unpinned_build_affinity_k3_einval_falls_back_to_allowed_cluster(tmp_path: Path) -> None:
+    """On SpacemiT K3, setting {0..15} without /proc/set_ai_thread raises EINVAL; verify fallback to {0..7}."""
+    import errno
+
+    k3_online = tmp_path / "k3_online"
+    k3_online.write_text("0-15\n", encoding="utf-8")
+
+    active_affinity: set[int] = {0}
+
+    def mock_get(_pid: int) -> set[int]:
+        return set(active_affinity)
+
+    def mock_k3_set(_pid: int, cpus: set[int]) -> None:
+        nonlocal active_affinity
+        if any(c >= 8 for c in cpus):
+            raise OSError(errno.EINVAL, "Invalid argument (AI core requires /proc/set_ai_thread)")
+        active_affinity = set(cpus)
+
+    with unpinned_build_affinity(
+        restore_profile="k3-x100",
+        restore_cpus=[0],
+        online_path=k3_online,
+        setaffinity_fn=mock_k3_set,
+        getaffinity_fn=mock_get,
+    ) as build_cpus:
+        assert build_cpus == [0, 1, 2, 3, 4, 5, 6, 7]
+        assert active_affinity == {0, 1, 2, 3, 4, 5, 6, 7}
+    assert active_affinity == {0}
+
+    # Also verify fallback to < 8 cluster when restore_profile is None
+    with unpinned_build_affinity(
+        restore_profile=None,
+        restore_cpus=[0],
+        online_path=k3_online,
+        setaffinity_fn=mock_k3_set,
+        getaffinity_fn=mock_get,
+    ) as build_cpus_no_prof:
+        assert build_cpus_no_prof == [0, 1, 2, 3, 4, 5, 6, 7]
+        assert active_affinity == {0, 1, 2, 3, 4, 5, 6, 7}
+    assert active_affinity == {0}
+
+
 def test_omp_shim_creation_and_startup_reexec(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify .omp_shim symlinks libomp.so.5 -> weft_core libomp.so and re-execs once at CLI startup."""
     fake_weft_lib = tmp_path / "weft_lib"

@@ -284,18 +284,49 @@ def unpinned_build_affinity(
     set_aff = setaffinity_fn or os.sched_setaffinity
     previous_cpus = sorted(get_aff(0))
     online_cpus = parse_online_cpus(online_path) or previous_cpus
+    spec = (
+        get_target_profile(restore_profile)
+        if isinstance(restore_profile, str)
+        else restore_profile
+    )
+    active_build_cpus = list(online_cpus)
     try:
         try:
             set_aff(0, set(online_cpus))
         except OSError:
-            online_cpus = previous_cpus
-        yield online_cpus
+            applied = False
+            if spec is not None and spec.allowed_cpus:
+                allowed_online = sorted(set(spec.allowed_cpus) & set(online_cpus)) or sorted(
+                    spec.allowed_cpus
+                )
+                try:
+                    set_aff(0, set(allowed_online))
+                    active_build_cpus = allowed_online
+                    applied = True
+                except OSError:
+                    pass
+            if not applied:
+                low_cluster = sorted(c for c in online_cpus if c < 8)
+                if low_cluster:
+                    try:
+                        set_aff(0, set(low_cluster))
+                        active_build_cpus = low_cluster
+                        applied = True
+                    except OSError:
+                        pass
+            if not applied:
+                active_build_cpus = previous_cpus
+        yield active_build_cpus
     finally:
         if restore_profile is not None and setaffinity_fn is None:
             bind_homogeneous_cpus(restore_profile, restore_cpus)
         else:
-            target_set = set(restore_cpus if restore_cpus is not None else previous_cpus)
-            set_aff(0, target_set)
+            fallback_restore = (
+                restore_cpus
+                if restore_cpus is not None
+                else (spec.cpus if spec is not None else previous_cpus)
+            )
+            set_aff(0, set(fallback_restore))
 
 
 @contextmanager
