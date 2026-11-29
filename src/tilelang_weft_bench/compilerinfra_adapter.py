@@ -61,25 +61,27 @@ def resolve_clean_compiler(
     prefer_bundled: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Resolve a C/C++ compiler driver skipping ccache symlinks, with weft_core clang/libomp fallback."""
-    extra_ldflags: list[str] = []
+    omp_ldflags: list[str] = []
+    bundled_clang: Path | None = None
+    try:
+        import weft_core
+
+        weft_root = Path(weft_core.__file__).resolve().parent
+        clang_candidate = weft_root / "bin" / "clang"
+        if clang_candidate.is_file() and os.access(clang_candidate, os.X_OK):
+            bundled_clang = clang_candidate
+        omp_dir = weft_root / "lib"
+        if (omp_dir / "libomp.so").is_file():
+            omp_ldflags = [f"-L{omp_dir}", f"-Wl,-rpath,{omp_dir}"]
+    except ImportError:
+        pass
 
     def bundled_driver() -> tuple[list[str], list[str]] | None:
-        try:
-            import weft_core
-        except ImportError:
+        if bundled_clang is None:
             return None
-        weft_root = Path(weft_core.__file__).resolve().parent
-        clang_bin = weft_root / "bin" / "clang"
-        if not (clang_bin.is_file() and os.access(clang_bin, os.X_OK)):
-            return None
-        omp_dir = weft_root / "lib"
-        ldflags = (
-            [f"-L{omp_dir}", f"-Wl,-rpath,{omp_dir}"]
-            if (omp_dir / "libomp.so").is_file()
-            else []
-        )
-        cmd = [str(clang_bin), "--driver-mode=g++"] if cxx else [str(clang_bin)]
-        return cmd, ldflags
+        if cxx:
+            return [str(bundled_clang), "--driver-mode=g++"], [*omp_ldflags, "-lstdc++"]
+        return [str(bundled_clang)], list(omp_ldflags)
 
     if prefer_bundled:
         bundled = bundled_driver()
@@ -87,7 +89,7 @@ def resolve_clean_compiler(
             return bundled
 
     raw_path = search_path if search_path is not None else os.environ.get("PATH", "")
-    names = ("clang++", "g++", "c++") if cxx else ("clang", "gcc", "cc")
+    names = ("clang++", "g++", "c++", "clang") if cxx else ("clang", "gcc", "cc")
     for directory in raw_path.split(os.pathsep):
         if not directory:
             continue
@@ -106,10 +108,10 @@ def resolve_clean_compiler(
                 "ccache" in part.lower() for part in resolved.parts
             ):
                 continue
-            bundled = bundled_driver()
-            if bundled is not None:
-                extra_ldflags = bundled[1]
-            return [str(resolved)], extra_ldflags
+            cmd = [str(candidate)]
+            if cxx and "clang" in resolved.name.lower() and "++" not in candidate.name:
+                cmd.append("--driver-mode=g++")
+            return cmd, list(omp_ldflags)
 
     bundled = bundled_driver()
     if bundled is not None:
@@ -648,12 +650,22 @@ def _compile_cimeas_callable(
         from weft_core.cpu import target as weft_cpu_target
         from weft_core.launcher import single_instance_abi
         from weft_core.options import WeftOptions, X86Options
+        from weft_core.target import CPUTarget
         from weft_core.toolchain import Toolchain
 
-        cpu_target = (
-            weft_cpu_target("native")
-            if platform.machine() == profile.architecture
-            else weft_cpu_target(
+        if platform.machine() == profile.architecture:
+            try:
+                cpu_target = weft_cpu_target("native")
+            except Exception:
+                cpu_target = CPUTarget(
+                    "weft",
+                    profile.architecture,
+                    profile.march,
+                    profile.abi,
+                    profile.vlen_bits,
+                )
+        else:
+            cpu_target = weft_cpu_target(
                 "x86-avx2"
                 if profile.architecture == "x86_64"
                 else (
@@ -662,7 +674,6 @@ def _compile_cimeas_callable(
                     else ("k3-a100" if profile.name.startswith("k3-a100") else "k3-x100")
                 )
             )
-        )
         option_cls = X86Options if cpu_target.arch == "x86_64" else WeftOptions
         raw_opts = dict(payload_doc.get("weft_options") or {})
         raw_opts.setdefault("num_cpu_threads", threads)

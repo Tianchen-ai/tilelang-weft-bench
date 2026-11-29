@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 from typing import Any
 
 from compilerinfra.performance import accuracy, check_protocol
@@ -223,6 +224,44 @@ def test_resolve_clean_compiler_skips_ccache_wrappers(tmp_path: Path) -> None:
     assert "ccache" not in cxx_cmd[0].lower()
 
 
+def test_resolve_clean_compiler_preserves_clangxx_symlink_and_cxx_mode(tmp_path: Path) -> None:
+    """Verify clang++ -> clang symlinks retain clang++ argv[0] (C++ mode) while skipping ccache."""
+    ccache_bin = tmp_path / "ccache"
+    ccache_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    ccache_bin.chmod(0o755)
+
+    ccache_front = tmp_path / "00_front_bin"
+    ccache_front.mkdir()
+    (ccache_front / "clang++").symlink_to(ccache_bin)
+    (ccache_front / "g++").symlink_to(ccache_bin)
+
+    llvm_bin = tmp_path / "llvm_lib_bin"
+    llvm_bin.mkdir()
+    real_clang = llvm_bin / "clang"
+    real_clang.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    real_clang.chmod(0o755)
+
+    usr_bin = tmp_path / "usr_bin"
+    usr_bin.mkdir()
+    clangxx_link = usr_bin / "clang++"
+    clangxx_link.symlink_to(real_clang)
+
+    search_path = os.pathsep.join([str(ccache_front), str(usr_bin)])
+    cxx_cmd, _ = resolve_clean_compiler(cxx=True, search_path=search_path)
+    # Must skip ccache_front/clang++ and preserve usr_bin/clang++ (NOT strip to llvm_lib_bin/clang)!
+    assert cxx_cmd == [str(clangxx_link)]
+    assert Path(cxx_cmd[0]).name == "clang++"
+
+    # When only plain `clang` (without `++` symlink) exists, must append --driver-mode=g++
+    clang_only_cmd, _ = resolve_clean_compiler(cxx=True, search_path=str(llvm_bin))
+    assert clang_only_cmd == [str(real_clang), "--driver-mode=g++"]
+
+    # Also check bundled fallback includes --driver-mode=g++ and -lstdc++ when cxx=True
+    bundled_cmd, bundled_ldflags = resolve_clean_compiler(cxx=True, prefer_bundled=True)
+    assert "--driver-mode=g++" in bundled_cmd
+    assert "-lstdc++" in bundled_ldflags
+
+
 def test_cimeas_unpack_and_tamper_detection(tmp_path: Path) -> None:
     fake_lib = tmp_path / "libtilelang_weft.so"
     fake_lib.write_bytes(b"ELF_STUB")
@@ -422,8 +461,9 @@ def test_live_weftir_cimeas_compilation_and_oracle_execution(tmp_path: Path) -> 
     weft_mod = weft_compiler.create_module(ctx, "tilelang_affine_kernel", [fn_op], type_encoder=emit_type)
     weftir_text = str(weft_mod)
 
+    live_target = "sg2044" if platform.machine() == "riscv64" else "x86-1t"
     payload = json.dumps({"task.weftir": weftir_text}).encode("utf-8")
-    cfg = {"exits": {"weft": {"options": {"profile": "x86-1t"}}}}
+    cfg = {"exits": {"weft": {"options": {"profile": live_target}}}}
     pkg = pack_cimeas(
         {
             "compilation_id": "cid_weftir_affine",
@@ -449,7 +489,7 @@ def test_live_weftir_cimeas_compilation_and_oracle_execution(tmp_path: Path) -> 
                 "op": "affine",
                 "shape": {"N": N},
                 "split": "holdout",
-                "target": "x86-1t",
+                "target": live_target,
                 "warmup": 2,
                 "samples": 3,
                 "verify_library": False,
@@ -458,6 +498,7 @@ def test_live_weftir_cimeas_compilation_and_oracle_execution(tmp_path: Path) -> 
         }
     )
     assert result["exit_code"] == 0
+    assert result["target"] == live_target
     assert result["split"] == "holdout"
     assert len(result["measurements"]) == 1
     m0 = result["measurements"][0]
