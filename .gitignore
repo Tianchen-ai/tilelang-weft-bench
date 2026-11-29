@@ -1,9 +1,11 @@
 .local/
 output/
+runs/
 build/
 dist/
 *.egg-info/
 __pycache__/
+.pytest_cache/
 *.py[cod]
 .venv/
 site/

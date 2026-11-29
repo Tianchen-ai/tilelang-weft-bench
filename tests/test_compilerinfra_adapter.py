@@ -1,0 +1,827 @@
+"""Unit & live C++/WeftIR tests for tilelang_weft_bench.compilerinfra_adapter:measure."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+from compilerinfra.performance import accuracy, check_protocol
+import pytest
+
+from tilelang_weft_bench.compilerinfra_adapter import (
+    MIN_TIMED_BATCH_MS,
+    bind_homogeneous_cpus,
+    measure,
+    pack_cimeas,
+    resolve_clean_compiler,
+    sample_adaptive_batches,
+    unpack_and_verify_cimeas,
+    validate_local_execution,
+    validate_safe_output_path,
+)
+
+_DUMMY_FINGERPRINT = {"product": "tilelang_weft", "version": "2.0.0", "sha256": "a" * 64}
+_DUMMY_ROOT_SHA = "b" * 64
+
+
+class _MockCompiler:
+    def __init__(
+        self,
+        _library: str | Path,
+        configuration: dict[str, Any] | None = None,
+        *,
+        fingerprint: Any = _DUMMY_FINGERPRINT,
+        exits: dict[str, Any] | None = None,
+    ) -> None:
+        self._config = dict(configuration or {})
+        self._fingerprint = fingerprint
+        self._exits = exits if exits is not None else {"weft": {"valid": True}}
+
+    def __enter__(self) -> "_MockCompiler":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        return None
+
+    def describe(self) -> dict[str, Any]:
+        return {
+            "fingerprint": self._fingerprint,
+            "configuration": self._config,
+            "exits": self._exits,
+        }
+
+
+def _make_explain_report(
+    *,
+    compilation_id: str,
+    compiler_candidate: str,
+    artifact_sha256: str,
+    package_sha256: str,
+    family: str,
+    selected_structure: str,
+    candidates_spec: list[dict[str, Any]],
+    product_default: bool,
+    configuration: dict[str, Any],
+) -> dict[str, Any]:
+    chosen = next(c for c in candidates_spec if c["candidate"] == selected_structure)
+    row_keys = list(chosen["rows"].keys())
+    events = [
+        {
+            "family": family,
+            "action": "candidate",
+            "implementation": f"levels/storage/supply::{c['candidate']}",
+            "operation": "tile.gemm",
+            "location": "kernel.py:1:1",
+            "value": c["candidate"],
+            "details": {
+                "candidate": c["candidate"],
+                "selected": c["candidate"] == selected_structure,
+                "eliminated": False,
+                "predicted_ns": c["predicted_ns"],
+                "rows": c["rows"],
+            },
+        }
+        for c in candidates_spec
+    ]
+    return {
+        "compilation_id": compilation_id,
+        "candidate": compiler_candidate,
+        "error": "",
+        "exit": "weft",
+        "calibration_profile": "x86-1t",
+        "root_sha256": _DUMMY_ROOT_SHA,
+        "artifact_sha256": artifact_sha256,
+        "package_sha256": package_sha256,
+        "product_default": product_default,
+        "configuration": configuration,
+        "fingerprint": _DUMMY_FINGERPRINT,
+        "identity": {
+            "compilation_id": compilation_id,
+            "compiler_candidate": compiler_candidate,
+            "artifact_sha256": artifact_sha256,
+            "decisions": [
+                {
+                    "family": family,
+                    "structure": selected_structure,
+                    "rows": row_keys,
+                }
+            ],
+        },
+        "events": events,
+    }
+
+
+def _gemm_row_dispatch_c_source(M: int, N: int, K: int, *, corrupt: bool = False) -> str:
+    bias_expr = " + 100.0f" if corrupt else ""
+    return f"""
+#include <stddef.h>
+#include <stdint.h>
+
+int ci_gemm_dispatch(void **args, int64_t row_idx, int threads) {{
+  (void)threads;
+  const float *X = (const float *)args[0];
+  const float *W = (const float *)args[1];
+  float *Y = (float *)args[2];
+  const size_t M = {M}u, N = {N}u, K = {K}u;
+  const size_t tile_n = (row_idx == 0) ? 4u : ((row_idx == 1) ? 8u : 16u);
+  for (size_t m = 0; m < M; ++m) {{
+    for (size_t nb = 0; nb < N; nb += tile_n) {{
+      const size_t n_end = (nb + tile_n < N) ? (nb + tile_n) : N;
+      for (size_t n = nb; n < n_end; ++n) {{
+        double acc = 0.0;
+        for (size_t k = 0; k < K; ++k) {{
+          acc += (double)X[m * K + k] * (double)W[n * K + k];
+        }}
+        Y[m * N + n] = (float)acc{bias_expr};
+      }}
+    }}
+  }}
+  return 0;
+}}
+"""
+
+
+def _rms_norm_c_source(M: int, N: int) -> str:
+    return f"""
+#include <math.h>
+#include <stddef.h>
+
+void ci_rms_norm(const float *X, const float *Weight, float *Y, float epsilon) {{
+  const size_t M = {M}u, N = {N}u;
+  for (size_t m = 0; m < M; ++m) {{
+    double sq = 0.0;
+    for (size_t n = 0; n < N; ++n) {{
+      double v = (double)X[m * N + n];
+      sq += v * v;
+    }}
+    double inv = 1.0 / sqrt(sq / (double)N + (double)epsilon);
+    for (size_t n = 0; n < N; ++n) {{
+      Y[m * N + n] = (float)((double)X[m * N + n] * inv * (double)Weight[n]);
+    }}
+  }}
+}}
+"""
+
+
+def test_local_execution_storage_and_affinity_guards(tmp_path: Path) -> None:
+    # 1. SSH transport & remote deployment must be cleanly rejected with run_locked_bench guidance
+    with pytest.raises(ValueError, match="run_locked_bench.py"):
+        validate_local_execution({}, {"transport": "ssh", "op": "gemm_f32"})
+    with pytest.raises(ValueError, match="run_locked_bench.py"):
+        validate_local_execution({}, {"deployment": {"host": "<user>@<host>"}, "op": "gemm_f32"})
+
+    # 2. Safe storage path enforcement for k1 (/data) and v100 (/mnt/data2)
+    with pytest.raises(ValueError, match="/data"):
+        validate_safe_output_path("k1", "/tmp/unsafe_k1_out", host_arch="riscv64")
+    with pytest.raises(ValueError, match="/mnt/data2"):
+        validate_safe_output_path("rvv-v100", "/home/unsafe_v100_out", host_arch="riscv64")
+
+    # 3. Homogeneous CPU core validation + k3-a100 /proc/set_ai_thread ordering
+    with pytest.raises(ValueError, match="disallowed core"):
+        bind_homogeneous_cpus("k1", [0, 4], bind_fn=lambda _: None)
+    with pytest.raises(ValueError, match="disallowed core"):
+        bind_homogeneous_cpus("k3-a100", [0], bind_fn=lambda _: None)
+    with pytest.raises(ValueError, match="disallowed core"):
+        bind_homogeneous_cpus("k3-x100", [8], bind_fn=lambda _: None)
+
+    call_order: list[str] = []
+    fake_ai_proc = tmp_path / "set_ai_thread"
+    fake_ai_proc.write_text("", encoding="utf-8")
+
+    def record_bind(cpus: list[int]) -> None:
+        # Must already contain PID before bind_cpus is invoked!
+        assert fake_ai_proc.read_text(encoding="utf-8") == str(os.getpid())
+        call_order.append(f"bind:{cpus}")
+
+    pinned = bind_homogeneous_cpus(
+        "k3-a100-8t",
+        [15, 8, 9, 10, 11, 12, 13, 14],
+        bind_fn=record_bind,
+        ai_thread_path=fake_ai_proc,
+    )
+    assert pinned == [8, 9, 10, 11, 12, 13, 14, 15]
+    assert call_order == ["bind:[8, 9, 10, 11, 12, 13, 14, 15]"]
+
+
+def test_resolve_clean_compiler_skips_ccache_wrappers(tmp_path: Path) -> None:
+    ccache_bin = tmp_path / "ccache"
+    ccache_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    ccache_bin.chmod(0o755)
+
+    wrapper_dir = tmp_path / "ccache_wrappers"
+    wrapper_dir.mkdir()
+    clang_symlink = wrapper_dir / "clang"
+    clang_symlink.symlink_to(ccache_bin)
+
+    cmd, _ = resolve_clean_compiler(cxx=False, search_path=str(wrapper_dir))
+    assert "ccache" not in cmd[0].lower()
+
+    cxx_cmd, _ = resolve_clean_compiler(cxx=True, search_path=str(wrapper_dir))
+    assert "ccache" not in cxx_cmd[0].lower()
+
+
+def test_cimeas_unpack_and_tamper_detection(tmp_path: Path) -> None:
+    fake_lib = tmp_path / "libtilelang_weft.so"
+    fake_lib.write_bytes(b"ELF_STUB")
+    cfg = {"exits": {"weft": {"options": {"profile": "x86-1t"}}}}
+    payload = json.dumps({"host.c": "void f(void){}", "abi": {"symbol": "f", "arguments": []}}).encode()
+    header_in = {
+        "compilation_id": "cid_001",
+        "compiler_candidate": "c0",
+        "decisions": [{"family": "supply::panel-residency", "structure": "streaming-direct", "rows": ["r0"]}],
+        "root_sha256": _DUMMY_ROOT_SHA,
+        "exit": "weft",
+        "configuration": cfg,
+        "fingerprint": _DUMMY_FINGERPRINT,
+    }
+    pkg_bytes = pack_cimeas(header_in, payload)
+    cimeas_file = tmp_path / "valid.cimeas"
+    cimeas_file.write_bytes(pkg_bytes)
+
+    header_out, payload_out = unpack_and_verify_cimeas(
+        cimeas_file,
+        library=fake_lib,
+        configuration=cfg,
+        expected_exit="weft",
+        expected_root_sha256=_DUMMY_ROOT_SHA,
+        compiler_factory=lambda lib, c: _MockCompiler(lib, c),
+    )
+    assert payload_out == payload
+    assert header_out["package_sha256"] == hashlib.sha256(pkg_bytes).hexdigest()
+
+    # Corrupt 1 byte of payload -> SHA-256 verification must reject
+    tampered = tmp_path / "tampered.cimeas"
+    tampered.write_bytes(pkg_bytes[:-1] + (b"X" if pkg_bytes[-1:] != b"X" else b"Y"))
+    with pytest.raises(ValueError, match="measured artifact payload differs from header"):
+        unpack_and_verify_cimeas(tampered)
+
+    # Fingerprint mismatch against installed library -> must reject
+    with pytest.raises(ValueError, match="fingerprint differs"):
+        unpack_and_verify_cimeas(
+            cimeas_file,
+            library=fake_lib,
+            configuration=cfg,
+            compiler_factory=lambda lib, c: _MockCompiler(lib, c, fingerprint={"sha256": "0" * 64}),
+        )
+
+    # Configuration mismatch -> must reject
+    with pytest.raises(ValueError, match="configuration differs"):
+        unpack_and_verify_cimeas(cimeas_file, configuration={"exits": {"weft": {"options": {"other": 1}}}})
+
+
+def test_adaptive_repeat_scales_under_coarse_rdtime_quantization() -> None:
+    # Simulate a coarse 25 us (25_000 ns) RISC-V rdtime counter with a 2 us microkernel:
+    # single calls observe 0 ns elapsed unless repeat >= 25!
+    virtual_ns = 0
+
+    def microkernel() -> None:
+        nonlocal virtual_ns
+        virtual_ns += 2_000  # 2 us per kernel invocation
+
+    def coarse_rdtime_ns() -> int:
+        return (virtual_ns // 25_000) * 25_000
+
+    res = sample_adaptive_batches(
+        microkernel,
+        warmup=2,
+        samples=5,
+        min_batch_ms=MIN_TIMED_BATCH_MS,
+        clock_ns=coarse_rdtime_ns,
+    )
+    assert res["calibrated_repeat"] >= 25
+    assert all(tot >= MIN_TIMED_BATCH_MS for tot in res["batch_totals_ms"])
+    assert len(res["samples_ms"]) == 5
+    assert all(s > 0.0 for s in res["samples_ms"])
+
+
+def test_live_weftir_cimeas_compilation_and_oracle_execution(tmp_path: Path) -> None:
+    """Build a real WeftIR module via weft_core 0.2.0, pack into CIMEAS1, and measure against weft_bench's C++ oracle."""
+    from weft_core import compiler as weft_compiler, dtypes as dt
+    from weft_core.diagnostics import SourceLocation
+    from weft_core.ir import IRBuilder
+    from weft_core.types import DomainType, LocalValueType, PointerType, ScalarType, emit_type
+
+    N = 257  # Prime holdout affine length
+    builder = IRBuilder()
+    loc = SourceLocation("affine_weftir.py", 1, 1)
+    sc_f32 = ScalarType(dt.f32)
+    sc_i1 = ScalarType(dt.i1)
+    ptr_f32 = PointerType(sc_f32)
+    tile_u32 = LocalValueType(ScalarType(dt.u32), (N,), (1,))
+    tile_i64 = LocalValueType(ScalarType(dt.i64), (N,), (1,))
+    tile_i1 = LocalValueType(sc_i1, (N,), (1,))
+    tile_f32 = LocalValueType(sc_f32, (N,), (1,))
+
+    body = builder.region((ptr_f32, ptr_f32, sc_f32, sc_f32), ("X", "Y", "scale", "bias"))
+    x_ptr, y_ptr, scale_val, bias_val = body.arguments
+    builder.emit(
+        body,
+        "weft_kernel.root_domain",
+        loc,
+        result_types=(DomainType("root", 0, -1, 0, "root", "exact"),),
+    )
+    (idx_u32,) = builder.emit(
+        body,
+        "weft_kernel.iota",
+        loc,
+        result_types=(tile_u32,),
+        attributes={"start": "0", "end": str(N)},
+    )
+    (offsets,) = builder.emit(
+        body,
+        "weft_kernel.widen",
+        loc,
+        operands=(idx_u32,),
+        result_types=(tile_i64,),
+    )
+    (mask,) = builder.emit(
+        body,
+        "weft_kernel.compare",
+        loc,
+        operands=(idx_u32, idx_u32),
+        result_types=(tile_i1,),
+        attributes={"predicate": '"eq"'},
+    )
+    (zero_f32,) = builder.emit(
+        body,
+        "arith.constant",
+        loc,
+        result_types=(sc_f32,),
+        attributes={"value": "0.0 : f32"},
+    )
+    (other_tile,) = builder.emit(
+        body,
+        "weft_kernel.select",
+        loc,
+        operands=(mask, zero_f32, zero_f32),
+        result_types=(tile_f32,),
+    )
+    (scale_tile,) = builder.emit(
+        body,
+        "weft_kernel.select",
+        loc,
+        operands=(mask, scale_val, scale_val),
+        result_types=(tile_f32,),
+    )
+    (bias_tile,) = builder.emit(
+        body,
+        "weft_kernel.select",
+        loc,
+        operands=(mask, bias_val, bias_val),
+        result_types=(tile_f32,),
+    )
+    (loaded,) = builder.emit(
+        body,
+        "weft_kernel.pointer_load",
+        loc,
+        operands=(x_ptr, offsets, mask, other_tile),
+        result_types=(tile_f32,),
+    )
+    (scaled,) = builder.emit(
+        body,
+        "weft_kernel.binary",
+        loc,
+        operands=(loaded, scale_tile),
+        result_types=(tile_f32,),
+        attributes={"kind": '"mul"'},
+    )
+    (out_tile,) = builder.emit(
+        body,
+        "weft_kernel.binary",
+        loc,
+        operands=(scaled, bias_tile),
+        result_types=(tile_f32,),
+        attributes={"kind": '"add"'},
+    )
+    builder.emit(
+        body,
+        "weft_kernel.pointer_store",
+        loc,
+        operands=(y_ptr, offsets, mask, out_tile),
+    )
+    builder.emit(body, "weft_kernel.return", loc)
+
+    fn_op = builder.operation(
+        "weft_kernel.kernel",
+        loc,
+        attributes={
+            "sym_name": '"tilelang_affine_kernel"',
+            "arg_names": '["X", "Y", "scale", "bias"]',
+            "arg_access": '["read", "write", "none", "none"]',
+            "arg_alias_sets": "array<i64: 1, 2, -1, -1>",
+            "strided_args": "[]",
+            "shape_symbols": "[]",
+            "source": '"affine_weftir.py:1:1"',
+        },
+        regions=(body,),
+    )
+    ctx = weft_compiler.Context()
+    weft_mod = weft_compiler.create_module(ctx, "tilelang_affine_kernel", [fn_op], type_encoder=emit_type)
+    weftir_text = str(weft_mod)
+
+    payload = json.dumps({"task.weftir": weftir_text}).encode("utf-8")
+    cfg = {"exits": {"weft": {"options": {"profile": "x86-1t"}}}}
+    pkg = pack_cimeas(
+        {
+            "compilation_id": "cid_weftir_affine",
+            "compiler_candidate": "c_base",
+            "decisions": [{"family": "weft::vector-schedule", "structure": "rvv-lmul1", "rows": ["r0"]}],
+            "root_sha256": _DUMMY_ROOT_SHA,
+            "exit": "weft",
+            "configuration": cfg,
+            "fingerprint": _DUMMY_FINGERPRINT,
+        },
+        payload,
+    )
+    pkg_path = tmp_path / "affine_weftir.cimeas"
+    pkg_path.write_bytes(pkg)
+
+    result = measure(
+        {
+            "candidate": "base",
+            "configuration": cfg,
+            "artifact_file": str(pkg_path),
+            "output_dir": str(tmp_path / "out_weftir"),
+            "workload": {
+                "op": "affine",
+                "shape": {"N": N},
+                "split": "holdout",
+                "target": "x86-1t",
+                "warmup": 2,
+                "samples": 3,
+                "verify_library": False,
+            },
+            "_bind_cpus_hook": lambda _: None,
+        }
+    )
+    assert result["exit_code"] == 0
+    assert result["split"] == "holdout"
+    assert len(result["measurements"]) == 1
+    m0 = result["measurements"][0]
+    assert m0["status"] == "passed"
+    assert m0["winner"] is True
+    assert check_protocol(result["protocol"], m0["measurement_receipt"])["comparable"] is True
+
+
+def test_end_to_end_multirow_oracle_and_v3_model_accuracy_scoring(tmp_path: Path) -> None:
+    """Verify automatic + forced row measurement, oracle failure rejection, and v3 accuracy (excluded == [])."""
+    family = "supply::panel-residency"
+    cfg_default = {"exits": {"weft": {"options": {"profile": "x86-1t"}}}}
+    cfg_alt = {
+        "nodes": {"supply": {"decisions": {family: {"candidate": "packed-l1-panel"}}}},
+        "exits": {"weft": {"options": {"profile": "x86-1t"}}},
+    }
+    records_path = tmp_path / "v3_records.json"
+
+    # First verify that a numerically broken kernel is REJECTED by weft_bench's C++ mathematical oracle!
+    bad_payload = json.dumps(
+        {
+            "host.c": _gemm_row_dispatch_c_source(5, 19, 37, corrupt=True),
+            "calling_convention": "row_dispatch",
+            "dispatch_symbol": "ci_gemm_dispatch",
+            "rows": ["r0"],
+        }
+    ).encode("utf-8")
+    bad_pkg = tmp_path / "corrupt.cimeas"
+    bad_pkg.write_bytes(
+        pack_cimeas(
+            {
+                "compilation_id": "cid_bad",
+                "compiler_candidate": "c_bad",
+                "decisions": [{"family": family, "structure": "streaming-direct", "rows": ["r0"]}],
+                "root_sha256": _DUMMY_ROOT_SHA,
+                "exit": "weft",
+                "configuration": cfg_default,
+                "fingerprint": _DUMMY_FINGERPRINT,
+            },
+            bad_payload,
+        )
+    )
+    with pytest.raises(ValueError, match="Mathematical oracle check failed"):
+        measure(
+            {
+                "candidate": "base",
+                "configuration": cfg_default,
+                "artifact_file": str(bad_pkg),
+                "output_dir": str(tmp_path / "out_bad"),
+                "workload": {
+                    "split_case": "holdout_gemm_f32_5x19x37",
+                    "target": "x86-1t",
+                    "verify_library": False,
+                },
+                "_bind_cpus_hook": lambda _: None,
+            }
+        )
+
+    # Measure two complete batches: 1 on calibration (128x256x256) and 1 on frozen holdout (5x19x37),
+    # plus rms_norm on holdout (127x257), each comparing 2 structures with multi-row tuning domains!
+    batches_spec = [
+        ("cal_gemm_f32_128x256x256", "gemm_f32", {"M": 128, "N": 256, "K": 256}, "calibration"),
+        ("holdout_gemm_f32_5x19x37", "gemm_f32", {"M": 5, "N": 19, "K": 37}, "holdout"),
+    ]
+
+    for idx, (batch_id, op_name, shape, split_name) in enumerate(batches_spec):
+        M, N, K = shape["M"], shape["N"], shape["K"]
+        c_src = _gemm_row_dispatch_c_source(M, N, K, corrupt=False)
+
+        payload_s1 = json.dumps(
+            {
+                "host.c": c_src,
+                "calling_convention": "row_dispatch",
+                "dispatch_symbol": "ci_gemm_dispatch",
+                "rows": ["r0", "r1", "r2"],
+                "default_row_id": "r1",
+            }
+        ).encode("utf-8")
+        payload_s2 = json.dumps(
+            {
+                "host.c": c_src + "\n/* packed-l1-panel variant */\n",
+                "calling_convention": "row_dispatch",
+                "dispatch_symbol": "ci_gemm_dispatch",
+                "rows": ["p0", "p1"],
+                "default_row_id": "p0",
+            }
+        ).encode("utf-8")
+
+        cid_s1 = f"cid_{idx}_s1"
+        cid_s2 = f"cid_{idx}_s2"
+        pkg_s1_bytes = pack_cimeas(
+            {
+                "compilation_id": cid_s1,
+                "compiler_candidate": "c_default",
+                "decisions": [{"family": family, "structure": "streaming-direct", "rows": ["r0", "r1", "r2"]}],
+                "root_sha256": _DUMMY_ROOT_SHA,
+                "exit": "weft",
+                "configuration": cfg_default,
+                "fingerprint": _DUMMY_FINGERPRINT,
+            },
+            payload_s1,
+        )
+        pkg_s2_bytes = pack_cimeas(
+            {
+                "compilation_id": cid_s2,
+                "compiler_candidate": "c_derived",
+                "decisions": [{"family": family, "structure": "packed-l1-panel", "rows": ["p0", "p1"]}],
+                "root_sha256": _DUMMY_ROOT_SHA,
+                "exit": "weft",
+                "configuration": cfg_alt,
+                "fingerprint": _DUMMY_FINGERPRINT,
+            },
+            payload_s2,
+        )
+
+        f_s1 = tmp_path / f"{cid_s1}.cimeas"
+        f_s2 = tmp_path / f"{cid_s2}.cimeas"
+        f_s1.write_bytes(pkg_s1_bytes)
+        f_s2.write_bytes(pkg_s2_bytes)
+
+        candidates_meta = [
+            {
+                "candidate": "streaming-direct",
+                "predicted_ns": 12000.0,
+                "rows": {
+                    "r0": {"predicted_ns": 14000.0, "terms": {"compute": {"value": 14000.0, "unit": "ns"}}},
+                    "r1": {"predicted_ns": 12000.0, "terms": {"compute": {"value": 12000.0, "unit": "ns"}}},
+                    "r2": {"predicted_ns": 13000.0, "terms": {"compute": {"value": 13000.0, "unit": "ns"}}},
+                },
+            },
+            {
+                "candidate": "packed-l1-panel",
+                "predicted_ns": 15000.0,
+                "rows": {
+                    "p0": {"predicted_ns": 15000.0, "terms": {"compute": {"value": 15000.0, "unit": "ns"}}},
+                    "p1": {"predicted_ns": 16500.0, "terms": {"compute": {"value": 16500.0, "unit": "ns"}}},
+                },
+            },
+        ]
+
+        default_explain = _make_explain_report(
+            compilation_id=cid_s1,
+            compiler_candidate="c_default",
+            artifact_sha256=hashlib.sha256(payload_s1).hexdigest(),
+            package_sha256=hashlib.sha256(pkg_s1_bytes).hexdigest(),
+            family=family,
+            selected_structure="streaming-direct",
+            candidates_spec=candidates_meta,
+            product_default=True,
+            configuration=cfg_default,
+        )
+        alt_explain = _make_explain_report(
+            compilation_id=cid_s2,
+            compiler_candidate="c_derived",
+            artifact_sha256=hashlib.sha256(payload_s2).hexdigest(),
+            package_sha256=hashlib.sha256(pkg_s2_bytes).hexdigest(),
+            family=family,
+            selected_structure="packed-l1-panel",
+            candidates_spec=candidates_meta,
+            product_default=False,
+            configuration=cfg_alt,
+        )
+
+        res_s1 = measure(
+            {
+                "candidate": "uuid_base",
+                "configuration": cfg_default,
+                "artifact_file": str(f_s1),
+                "output_dir": str(tmp_path / f"run_{cid_s1}"),
+                "workload": {
+                    "batch": batch_id,
+                    "op": op_name,
+                    "shape": shape,
+                    "split": split_name,
+                    "target": "x86-1t",
+                    "family": family,
+                    "warmup": 1,
+                    "samples": 3,
+                    "records_file": str(records_path),
+                    "prediction": default_explain,
+                    "default_prediction": default_explain,
+                    "verify_library": False,
+                },
+                "_bind_cpus_hook": lambda _: None,
+            }
+        )
+        # 3 rows in streaming-direct -> 1 automatic (r1) + 2 forced (r0, r2)
+        assert res_s1["winner_row_id"] == "r1"
+        assert [(m["row_selection"], m["row_id"]) for m in res_s1["measurements"]] == [
+            ("automatic", "r1"),
+            ("forced", "r0"),
+            ("forced", "r2"),
+        ]
+
+        res_s2 = measure(
+            {
+                "candidate": "uuid_derived",
+                "configuration": cfg_alt,
+                "artifact_file": str(f_s2),
+                "output_dir": str(tmp_path / f"run_{cid_s2}"),
+                "workload": {
+                    "batch": batch_id,
+                    "op": op_name,
+                    "shape": shape,
+                    "split": split_name,
+                    "target": "x86-1t",
+                    "family": family,
+                    "warmup": 1,
+                    "samples": 3,
+                    "records_file": str(records_path),
+                    "prediction": alt_explain,
+                    "default_prediction": default_explain,
+                    "verify_library": False,
+                },
+                "_bind_cpus_hook": lambda _: None,
+            }
+        )
+        assert res_s2["winner_row_id"] == "p0"
+        assert [(m["row_selection"], m["row_id"]) for m in res_s2["measurements"]] == [
+            ("automatic", "p0"),
+            ("forced", "p1"),
+        ]
+
+    # Score with CompilerInfra 0.6.0's exact accuracy(..., k=1) verifier!
+    records_doc = json.loads(records_path.read_text(encoding="utf-8"))
+    assert records_doc["version"] == 3
+    scored = accuracy(records_doc, k=1)
+    assert scored["excluded"] == [], f"Unexpected excluded batches: {scored['excluded']}"
+    assert len(scored["calibration"]["batches"]) == 1
+    assert len(scored["holdout"]["batches"]) == 1
+    assert scored["calibration"]["selected_over_best"] >= 1.0
+    assert scored["holdout"]["selected_over_best"] >= 1.0
+
+    # Also test scalar-bearing operator (rms_norm 127x257 holdout) through typed ABI
+    rms_payload = json.dumps(
+        {
+            "host.c": _rms_norm_c_source(127, 257),
+            "abi": {
+                "symbol": "ci_rms_norm",
+                "declaration": "void ci_rms_norm(const float *X, const float *Weight, float *Y, float epsilon);",
+                "arguments": [
+                    {"name": "X", "kind": "pointer", "c_type": "const float *", "dtype": "f32", "encoding": "dense.f32", "shape": [127, 257], "access": "read"},
+                    {"name": "Weight", "kind": "pointer", "c_type": "const float *", "dtype": "f32", "encoding": "dense.f32", "shape": [257], "access": "read"},
+                    {"name": "Y", "kind": "pointer", "c_type": "float *", "dtype": "f32", "encoding": "dense.f32", "shape": [127, 257], "access": "write"},
+                    {"name": "epsilon", "kind": "scalar", "c_type": "float", "dtype": "f32"},
+                ],
+                "shape_parameters": [],
+            },
+        }
+    ).encode("utf-8")
+    rms_pkg = tmp_path / "rms_127x257.cimeas"
+    rms_pkg.write_bytes(
+        pack_cimeas(
+            {
+                "compilation_id": "cid_rms_holdout",
+                "compiler_candidate": "c_default",
+                "decisions": [{"family": "cpu::work-partition", "structure": "row-grain-1d", "rows": ["g1"]}],
+                "root_sha256": _DUMMY_ROOT_SHA,
+                "exit": "weft",
+                "configuration": cfg_default,
+                "fingerprint": _DUMMY_FINGERPRINT,
+            },
+            rms_payload,
+        )
+    )
+    rms_res = measure(
+        {
+            "candidate": "base",
+            "configuration": cfg_default,
+            "artifact_file": str(rms_pkg),
+            "output_dir": str(tmp_path / "out_rms"),
+            "workload": {
+                "split_case": "holdout_rms_norm_127x257",
+                "target": "x86-1t",
+                "warmup": 1,
+                "samples": 3,
+                "verify_library": False,
+            },
+            "_bind_cpus_hook": lambda _: None,
+        }
+    )
+    assert rms_res["exit_code"] == 0
+    assert rms_res["split"] == "holdout"
+    assert rms_res["measurements"][0]["status"] == "passed"
+
+
+def test_bf16_gemm_holdout_oracle_and_op_alias_resolution(tmp_path: Path) -> None:
+    """Verify gemm_bf16_f32 prime 5x19x37 holdout shape passes weft_bench's C++ MatmulInputs oracle."""
+    bf16_c_src = """
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+static float decode_bf16(uint16_t bits16) {
+  uint32_t bits32 = ((uint32_t)bits16) << 16;
+  float out = 0.0f;
+  memcpy(&out, &bits32, sizeof(out));
+  return out;
+}
+
+void ci_gemm_bf16(const uint16_t *X, const uint16_t *W, float *Y) {
+  const size_t M = 5u, N = 19u, K = 37u;
+  for (size_t m = 0; m < M; ++m) {
+    for (size_t n = 0; n < N; ++n) {
+      double acc = 0.0;
+      for (size_t k = 0; k < K; ++k) {
+        acc += (double)decode_bf16(X[m * K + k]) * (double)decode_bf16(W[n * K + k]);
+      }
+      Y[m * N + n] = (float)acc;
+    }
+  }
+}
+"""
+    cfg = {"exits": {"weft": {"options": {"profile": "rvv-v100"}}}}
+    bf16_payload = json.dumps(
+        {
+            "host.c": bf16_c_src,
+            "abi": {
+                "symbol": "ci_gemm_bf16",
+                "declaration": "void ci_gemm_bf16(const uint16_t *X, const uint16_t *W, float *Y);",
+                "arguments": [
+                    {"name": "X", "kind": "pointer", "c_type": "const uint16_t *", "dtype": "bf16", "encoding": "dense.bf16", "shape": [5, 37], "access": "read"},
+                    {"name": "W", "kind": "pointer", "c_type": "const uint16_t *", "dtype": "bf16", "encoding": "dense.bf16", "shape": [19, 37], "access": "read"},
+                    {"name": "Y", "kind": "pointer", "c_type": "float *", "dtype": "f32", "encoding": "dense.f32", "shape": [5, 19], "access": "write"},
+                ],
+                "shape_parameters": [],
+            },
+        }
+    ).encode("utf-8")
+    bf16_pkg = tmp_path / "bf16_holdout.cimeas"
+    bf16_pkg.write_bytes(
+        pack_cimeas(
+            {
+                "compilation_id": "cid_bf16_v100",
+                "compiler_candidate": "c0",
+                "decisions": [{"family": "cpu::contraction-engine", "structure": "rvv-zvfbfwma", "rows": ["r0"]}],
+                "root_sha256": _DUMMY_ROOT_SHA,
+                "exit": "weft",
+                "configuration": cfg,
+                "fingerprint": _DUMMY_FINGERPRINT,
+            },
+            bf16_payload,
+        )
+    )
+    res = measure(
+        {
+            "candidate": "base",
+            "configuration": cfg,
+            "artifact_file": str(bf16_pkg),
+            "output_dir": str(tmp_path / "out_bf16"),
+            "workload": {
+                "split_case": "holdout_gemm_bf16_f32_5x19x37",
+                "target": "rvv-v100",
+                "host_arch": "x86_64",
+                "warmup": 1,
+                "samples": 3,
+                "verify_library": False,
+            },
+            "_bind_cpus_hook": lambda _: None,
+        }
+    )
+    assert res["exit_code"] == 0
+    assert res["target"] == "v100"
+    assert res["case"] == "gemm_bf16_f32"
+    assert res["split"] == "holdout"
+    assert res["measurements"][0]["status"] == "passed"
+

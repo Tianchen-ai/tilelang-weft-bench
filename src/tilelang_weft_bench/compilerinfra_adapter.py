@@ -1,0 +1,1440 @@
+"""CompilerInfra 0.6.0 local-on-target measurement adapter for TileLang-Weft 2.0."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, replace
+import ctypes
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import statistics
+import subprocess
+import time
+from types import SimpleNamespace
+from typing import Any, Callable, Mapping
+from uuid import uuid4
+
+from compilerinfra.measured import unpack as unpack_cimeas
+from compilerinfra.performance import check_protocol, measurement_rows, timed_receipt
+
+from .catalogs.profiles import TargetProfile, get_target_profile, normalize_target_name
+from .splits import get_split_case, resolve_split
+
+MIN_TIMED_BATCH_MS = 0.05  # 50 us minimum batch to prevent coarse RISC-V rdtime 0.0 ms quantization
+MAX_ADAPTIVE_REPEAT = 1_000_000
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+_CTYPE_BY_DTYPE: dict[str, Any] = {
+    "f32": ctypes.c_float,
+    "f64": ctypes.c_double,
+    "i1": ctypes.c_bool,
+    "u1": ctypes.c_bool,
+    "i8": ctypes.c_int8,
+    "u8": ctypes.c_uint8,
+    "i16": ctypes.c_int16,
+    "u16": ctypes.c_uint16,
+    "i32": ctypes.c_int32,
+    "u32": ctypes.c_uint32,
+    "i64": ctypes.c_int64,
+    "u64": ctypes.c_uint64,
+    "index": ctypes.c_size_t,
+}
+
+
+def pack_cimeas(header: Mapping[str, Any], payload: bytes) -> bytes:
+    """Pack a CIMEAS1 self-identifying artifact matching CompilerInfra ProductABI.cpp."""
+    body_header = dict(header)
+    body_header["artifact_sha256"] = hashlib.sha256(payload).hexdigest()
+    encoded_header = json.dumps(body_header, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return b"CIMEAS1\n" + str(len(encoded_header)).encode("ascii") + b"\n" + encoded_header + payload
+
+
+def resolve_clean_compiler(
+    *,
+    cxx: bool = False,
+    search_path: str | None = None,
+    prefer_bundled: bool = False,
+) -> tuple[list[str], list[str]]:
+    """Resolve a C/C++ compiler driver skipping ccache symlinks, with weft_core clang/libomp fallback."""
+    extra_ldflags: list[str] = []
+
+    def bundled_driver() -> tuple[list[str], list[str]] | None:
+        try:
+            import weft_core
+        except ImportError:
+            return None
+        weft_root = Path(weft_core.__file__).resolve().parent
+        clang_bin = weft_root / "bin" / "clang"
+        if not (clang_bin.is_file() and os.access(clang_bin, os.X_OK)):
+            return None
+        omp_dir = weft_root / "lib"
+        ldflags = (
+            [f"-L{omp_dir}", f"-Wl,-rpath,{omp_dir}"]
+            if (omp_dir / "libomp.so").is_file()
+            else []
+        )
+        cmd = [str(clang_bin), "--driver-mode=g++"] if cxx else [str(clang_bin)]
+        return cmd, ldflags
+
+    if prefer_bundled:
+        bundled = bundled_driver()
+        if bundled is not None:
+            return bundled
+
+    raw_path = search_path if search_path is not None else os.environ.get("PATH", "")
+    names = ("clang++", "g++", "c++") if cxx else ("clang", "gcc", "cc")
+    for directory in raw_path.split(os.pathsep):
+        if not directory:
+            continue
+        dir_path = Path(directory)
+        if any("ccache" in part.lower() for part in dir_path.parts):
+            continue
+        for name in names:
+            candidate = dir_path / name
+            if not (candidate.exists() and os.access(candidate, os.X_OK)):
+                continue
+            try:
+                resolved = candidate.resolve(strict=True)
+            except OSError:
+                continue
+            if "ccache" in resolved.name.lower() or any(
+                "ccache" in part.lower() for part in resolved.parts
+            ):
+                continue
+            bundled = bundled_driver()
+            if bundled is not None:
+                extra_ldflags = bundled[1]
+            return [str(resolved)], extra_ldflags
+
+    bundled = bundled_driver()
+    if bundled is not None:
+        return bundled
+    raise FileNotFoundError(
+        f"No non-ccache {'C++' if cxx else 'C'} compiler found in PATH or weft_core/bin/clang"
+    )
+
+
+def validate_local_execution(
+    request: Mapping[str, Any],
+    workload: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Reject remote SSH transport; require local-on-target execution under run_locked_bench.py."""
+    env_spec = workload.get("environment")
+    env_dict: dict[str, Any] = {}
+    if isinstance(env_spec, Mapping):
+        env_dict = dict(env_spec)
+    elif isinstance(env_spec, (str, Path)) and Path(env_spec).is_file():
+        loaded = json.loads(Path(env_spec).read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            env_dict = loaded
+
+    transport = (
+        workload.get("transport")
+        or request.get("transport")
+        or env_dict.get("transport")
+    )
+    deployment = workload.get("deployment") or env_dict.get("deployment") or {}
+    remote_host = deployment.get("host") if isinstance(deployment, Mapping) else None
+    if transport == "ssh" or (
+        remote_host
+        and str(remote_host).lower() not in {"", "local", "localhost"}
+        and transport != "local"
+    ):
+        raise ValueError(
+            "Remote SSH transport is not supported in tilelang_weft_bench.compilerinfra_adapter:measure; "
+            "open and measure the installed candidate directly on the target host under "
+            ".agents/skills/riscv-weft-bench/scripts/run_locked_bench.py."
+        )
+    return env_dict
+
+
+def validate_safe_output_path(
+    profile: TargetProfile | str,
+    output_dir: Path | str,
+    *,
+    host_arch: str | None = None,
+    enforce: bool = False,
+    extra_paths: tuple[Path | str, ...] = (),
+) -> Path:
+    """Enforce /data on k1 and /mnt/data2 on v100 so root/home filesystems never fill."""
+    spec = get_target_profile(profile) if isinstance(profile, str) else profile
+    resolved_out = Path(output_dir).expanduser().resolve()
+    active_arch = host_arch or platform.machine()
+
+    if spec.required_storage_prefix and (enforce or active_arch == "riscv64"):
+        required_root = Path(spec.required_storage_prefix).resolve()
+        for raw_path in (resolved_out, *(Path(p).expanduser().resolve() for p in extra_paths)):
+            if raw_path != required_root and required_root not in raw_path.parents:
+                raise ValueError(
+                    f"Target profile {spec.name!r} requires output and worker paths under "
+                    f"{spec.required_storage_prefix!r}; got {str(raw_path)!r}"
+                )
+    return resolved_out
+
+
+def bind_homogeneous_cpus(
+    profile: TargetProfile | str,
+    cpus: list[int] | tuple[int, ...] | None = None,
+    *,
+    bind_fn: Callable[[list[int]], Any] | None = None,
+    ai_thread_path: Path = Path("/proc/set_ai_thread"),
+    host_arch: str | None = None,
+) -> list[int]:
+    """Validate homogeneous core IDs, register /proc/set_ai_thread on k3-a100, and pin affinity."""
+    spec = get_target_profile(profile) if isinstance(profile, str) else profile
+    selected = list(spec.cpus if cpus is None else cpus)
+    if not selected or any(type(c) is not int or c < 0 for c in selected):
+        raise ValueError(f"CPU affinity requires non-negative integer core IDs, got {cpus!r}")
+    if len(set(selected)) != len(selected):
+        raise ValueError(f"CPU affinity list contains duplicate core IDs: {selected}")
+
+    allowed = set(spec.allowed_cpus)
+    disallowed = sorted(set(selected) - allowed)
+    if disallowed:
+        raise ValueError(
+            f"Target profile {spec.name!r} requires homogeneous cores within "
+            f"{list(spec.allowed_cpus)}; disallowed core(s): {disallowed}"
+        )
+
+    ordered = sorted(selected)
+    active_arch = host_arch or platform.machine()
+
+    # Mandatory K3-A100 rule: write PID to /proc/set_ai_thread BEFORE sched_setaffinity.
+    if spec.requires_ai_thread and ai_thread_path.exists():
+        ai_thread_path.write_text(str(os.getpid()), encoding="utf-8")
+
+    if bind_fn is not None:
+        bind_fn(ordered)
+    elif active_arch == spec.architecture:
+        from weft_core.cpu import bind_cpus
+
+        bind_cpus(ordered)
+    return ordered
+
+
+def unpack_and_verify_cimeas(
+    artifact_file: Path | str,
+    *,
+    library: Path | str | None = None,
+    configuration: Mapping[str, Any] | None = None,
+    expected_exit: str | None = None,
+    expected_root_sha256: str | None = None,
+    compiler_factory: Callable[..., Any] | None = None,
+) -> tuple[dict[str, Any], bytes]:
+    """Unpack a CIMEAS1 package and verify SHA-256, exit, root_sha256, configuration, and fingerprint."""
+    contents = Path(artifact_file).read_bytes()
+    header, payload = unpack_cimeas(contents)
+
+    required_keys = {
+        "compilation_id",
+        "compiler_candidate",
+        "artifact_sha256",
+        "package_sha256",
+        "root_sha256",
+        "exit",
+        "configuration",
+        "fingerprint",
+        "decisions",
+    }
+    missing = sorted(required_keys - header.keys())
+    if missing:
+        raise ValueError(f"measured artifact header missing required keys: {missing}")
+
+    for sha_key in ("artifact_sha256", "package_sha256", "root_sha256"):
+        value = header.get(sha_key)
+        if not isinstance(value, str) or not _HEX64_RE.fullmatch(value):
+            raise ValueError(f"invalid {sha_key} in measured artifact header: {value!r}")
+
+    if not isinstance(header["exit"], str) or not header["exit"]:
+        raise ValueError("measured artifact header has empty exit")
+    if expected_exit is not None and header["exit"] != expected_exit:
+        raise ValueError(
+            f"measured artifact exit {header['exit']!r} differs from expected {expected_exit!r}"
+        )
+    if expected_root_sha256 is not None and header["root_sha256"] != expected_root_sha256:
+        raise ValueError(
+            f"measured artifact root_sha256 {header['root_sha256']!r} differs from "
+            f"expected {expected_root_sha256!r}"
+        )
+    if not isinstance(header["configuration"], dict):
+        raise ValueError("measured artifact header configuration must be a JSON object")
+    if not isinstance(header["decisions"], list):
+        raise ValueError("measured artifact header decisions must be a JSON list")
+
+    if library is not None:
+        if compiler_factory is None:
+            from compilerinfra import Compiler as compiler_factory
+        with compiler_factory(library, configuration) as compiler:
+            desc = compiler.describe()
+        if header["exit"] not in desc.get("exits", {}):
+            raise ValueError(
+                f"measured artifact exit {header['exit']!r} is not present in installed compiler library"
+            )
+        if header["fingerprint"] != desc.get("fingerprint"):
+            raise ValueError(
+                "measured artifact fingerprint differs from installed compiler library"
+            )
+        if header["configuration"] != desc.get("configuration"):
+            raise ValueError(
+                "measured artifact effective configuration differs from compiler candidate"
+            )
+    elif configuration is not None and dict(configuration) != header["configuration"]:
+        raise ValueError(
+            "measured artifact configuration differs from requested candidate configuration"
+        )
+
+    return header, payload
+
+
+def sample_adaptive_batches(
+    invoke_fn: Callable[[], None],
+    *,
+    warmup: int = 3,
+    samples: int = 5,
+    min_batch_ms: float = MIN_TIMED_BATCH_MS,
+    batch_ms: float | None = None,
+    reset_fn: Callable[[], None] | None = None,
+    reset_each_call: bool = False,
+    clock_ns: Callable[[], int] = time.perf_counter_ns,
+) -> dict[str, Any]:
+    """Run warmup + adaptive repeat calibration + timed sampling with >= 0.05 ms batch floor."""
+    if warmup < 0 or samples < 1:
+        raise ValueError(f"invalid timing counts: warmup={warmup}, samples={samples}")
+    effective_floor_ms = max(MIN_TIMED_BATCH_MS, float(min_batch_ms))
+    target_batch_ms = max(
+        effective_floor_ms,
+        float(batch_ms) if batch_ms is not None else effective_floor_ms,
+    )
+
+    def run_batch(count: int) -> float:
+        if reset_each_call and reset_fn is not None:
+            total_ns = 0
+            for _ in range(count):
+                reset_fn()
+                t0 = clock_ns()
+                invoke_fn()
+                t1 = clock_ns()
+                total_ns += max(0, t1 - t0)
+            return total_ns / 1e6
+        if reset_fn is not None:
+            reset_fn()
+        t0 = clock_ns()
+        for _ in range(count):
+            invoke_fn()
+        t1 = clock_ns()
+        return max(0, t1 - t0) / 1e6
+
+    for _ in range(warmup):
+        if reset_fn is not None:
+            reset_fn()
+        invoke_fn()
+
+    repeat = 1
+    calibration_batches = 0
+    while True:
+        elapsed_ms = run_batch(repeat)
+        calibration_batches += 1
+        if elapsed_ms >= target_batch_ms or repeat >= MAX_ADAPTIVE_REPEAT:
+            break
+        # Handle coarse rdtime ticks where elapsed_ms == 0.0 by scaling geometrically up to 16x.
+        safe_elapsed = max(elapsed_ms, 1e-4)
+        factor = min(16.0, max(2.0, math.ceil(target_batch_ms / safe_elapsed)))
+        repeat = min(MAX_ADAPTIVE_REPEAT, max(repeat + 1, int(math.ceil(repeat * factor))))
+
+    samples_ms: list[float] = []
+    batch_totals_ms: list[float] = []
+    sample_repeats: list[int] = []
+
+    for _ in range(samples):
+        actual_repeat = repeat
+        elapsed_ms = run_batch(actual_repeat)
+        while elapsed_ms < effective_floor_ms and actual_repeat < MAX_ADAPTIVE_REPEAT:
+            extra_factor = max(1.0, math.ceil(effective_floor_ms / max(elapsed_ms, 1e-4)) - 1.0)
+            chunk = min(
+                MAX_ADAPTIVE_REPEAT - actual_repeat,
+                max(1, int(math.ceil(actual_repeat * extra_factor))),
+            )
+            elapsed_ms += run_batch(chunk)
+            actual_repeat += chunk
+        if elapsed_ms <= 0.0 or not math.isfinite(elapsed_ms):
+            raise RuntimeError(
+                f"Timer failed to observe positive elapsed duration after {actual_repeat} repeats"
+            )
+        samples_ms.append(elapsed_ms / actual_repeat)
+        batch_totals_ms.append(elapsed_ms)
+        sample_repeats.append(actual_repeat)
+
+    return {
+        "samples_ms": samples_ms,
+        "median_ms": statistics.median(samples_ms),
+        "calibrated_repeat": repeat,
+        "sample_repeats": sample_repeats,
+        "batch_totals_ms": batch_totals_ms,
+        "calibration_batches": calibration_batches,
+        "min_batch_ms": effective_floor_ms,
+    }
+
+
+def _resolve_case_and_shape(
+    workload: Mapping[str, Any],
+    profile: TargetProfile,
+) -> tuple[Any, str, dict[str, int], int]:
+    """Resolve the weft_bench Case, split name, shape dict, and random seed."""
+    from weft_bench.operators import catalog as operator_catalog
+    from weft_bench.operators import get as get_operator
+
+    split_case_id = workload.get("split_case")
+    if isinstance(split_case_id, str) and split_case_id:
+        sc = get_split_case(split_case_id)
+        op_name = sc.op
+        shape = dict(workload.get("shape") or sc.shape)
+        seed = int(workload.get("seed", sc.seed))
+        split = resolve_split({**workload, "split": workload.get("split", sc.split)}, op=op_name, shape=shape)
+    else:
+        raw_op = workload.get("op") or workload.get("case")
+        if not isinstance(raw_op, str) or not raw_op:
+            cases_list = workload.get("cases")
+            if isinstance(cases_list, (list, tuple)) and len(cases_list) == 1:
+                raw_op = str(cases_list[0])
+            else:
+                raise ValueError("workload must specify 'op' (or 'case' / 'split_case')")
+        known = operator_catalog()
+        if raw_op in known:
+            op_name = raw_op
+        else:
+            raw_shape = workload.get("shape") or {}
+            phase = "decode" if isinstance(raw_shape, Mapping) and raw_shape.get("M") == 1 else "prefill"
+            candidate_op = f"{raw_op}_{phase}"
+            if candidate_op in known:
+                op_name = candidate_op
+            else:
+                raise ValueError(f"unknown weft_bench operator {raw_op!r}")
+
+        base_case = get_operator(op_name)
+        default_shape = dict(base_case.shape)
+        if op_name == "gemm_f32" and profile.architecture == "riscv64":
+            default_shape = {"M": 128, "N": 256, "K": 256}
+        shape = {**default_shape, **(workload.get("shape") or {})}
+        seed = int(workload.get("seed", 410))
+        split = resolve_split(workload, op=op_name, shape=shape)
+
+    case = get_operator(op_name, shape)
+    return case, split, dict(case.shape), seed
+
+
+def _default_abi_for_case(case: Any, symbol: str = "ci_weft_entry") -> dict[str, Any]:
+    """Construct a standard canonical argument ABI matching weft_bench's workload ports & scalars."""
+    from weft_bench.workloads import parameter_defaults, ports
+
+    declared_ports = ports(case)
+    scalars = parameter_defaults(case)
+    arguments: list[dict[str, Any]] = []
+    c_params: list[str] = []
+
+    c_ptr_types = {
+        "f32": "float",
+        "f64": "double",
+        "f16": "_Float16",
+        "bf16": "uint16_t",
+        "i1": "bool",
+        "i8": "int8_t",
+        "u8": "uint8_t",
+        "i16": "int16_t",
+        "u16": "uint16_t",
+        "i32": "int32_t",
+        "u32": "uint32_t",
+        "i64": "int64_t",
+        "u64": "uint64_t",
+    }
+
+    whole_workload = case.family in ("vec_dot", "dequantize", "quantize")
+    for port in declared_ports:
+        elem_c = c_ptr_types.get(port.dtype, "uint8_t")
+        access = {"input": "read", "output": "write", "inout": "readwrite"}[port.access]
+        const_qual = "const " if access == "read" else ""
+        c_type = f"{const_qual}{elem_c} *"
+        encoding = (
+            "dense." + port.dtype
+            if port.dtype in c_ptr_types
+            else port.dtype.upper()
+        )
+        arg_entry: dict[str, Any] = {
+            "name": port.name,
+            "kind": "view" if (port.strides or whole_workload) else "pointer",
+            "c_type": c_type,
+            "dtype": port.dtype if port.dtype in c_ptr_types else "u8",
+            "encoding": encoding,
+            "shape": list(port.shape),
+            "strided": bool(port.strides),
+            "access": access,
+        }
+        arguments.append(arg_entry)
+        c_params.append(f"{c_type}{port.name}")
+
+    for scalar_name in scalars:
+        s_dtype = "i32" if scalar_name == "start" else "f32"
+        s_ctype = "int32_t" if s_dtype == "i32" else "float"
+        arguments.append(
+            {
+                "name": scalar_name,
+                "kind": "scalar",
+                "c_type": s_ctype,
+                "dtype": s_dtype,
+            }
+        )
+        c_params.append(f"{s_ctype} {scalar_name}")
+
+    return {
+        "symbol": symbol,
+        "declaration": f"void {symbol}({', '.join(c_params)});",
+        "arguments": arguments,
+        "shape_parameters": [],
+    }
+
+
+def _extract_decisions_and_rows(
+    header: Mapping[str, Any],
+    payload_doc: Mapping[str, Any] | None,
+    requested_family: str | None,
+) -> tuple[str | None, dict[str, str], list[str], str | None]:
+    """Extract structures map, primary decision family, and ordered legal row_ids."""
+    decisions = header.get("decisions") or []
+    structures: dict[str, str] = {}
+    chosen_family: str | None = requested_family
+    row_ids: list[str] = []
+
+    for item in decisions:
+        if isinstance(item, Mapping) and item.get("family") and item.get("structure"):
+            fam = str(item["family"])
+            structures[fam] = str(item["structure"])
+
+    if chosen_family is not None:
+        matched = [
+            d for d in decisions if isinstance(d, Mapping) and d.get("family") == chosen_family
+        ]
+        if not matched:
+            raise ValueError(
+                f"requested decision family {chosen_family!r} not present in artifact decisions "
+                f"{list(structures)}"
+            )
+        raw_rows = matched[0].get("rows") or []
+        row_ids = [str(r) for r in raw_rows]
+    elif decisions:
+        multi = [
+            d for d in decisions if isinstance(d, Mapping) and len(d.get("rows") or []) > 1
+        ]
+        selected_dec = multi[0] if multi else decisions[-1]
+        chosen_family = str(selected_dec.get("family")) if selected_dec.get("family") else None
+        row_ids = [str(r) for r in (selected_dec.get("rows") or [])]
+
+    default_winner: str | None = None
+    if payload_doc is not None:
+        payload_rows = payload_doc.get("rows")
+        if not row_ids and isinstance(payload_rows, list) and payload_rows:
+            row_ids = [
+                str(r["row_id"] if isinstance(r, Mapping) and "row_id" in r else r)
+                for r in payload_rows
+            ]
+        elif not row_ids and isinstance(payload_rows, Mapping) and payload_rows:
+            row_ids = [str(k) for k in payload_rows.keys()]
+        if payload_doc.get("default_row_id") is not None:
+            default_winner = str(payload_doc["default_row_id"])
+
+    if not row_ids:
+        row_ids = ["0"]
+
+    seen: set[str] = set()
+    deduped: list[str] = []
+    for rid in row_ids:
+        if rid not in seen:
+            seen.add(rid)
+            deduped.append(rid)
+
+    return chosen_family, structures, deduped, default_winner
+
+
+class CompiledCimeasCallable:
+    """Loaded RTLD_LOCAL native callable compiled from a verified CIMEAS1 payload."""
+
+    def __init__(
+        self,
+        *,
+        abi: dict[str, Any],
+        aliases: dict[str, str],
+        row_ids: list[str],
+        invoke_row: Callable[[list[int], str, int], None],
+        default_winner_row_id: str | None = None,
+        close_fn: Callable[[], None] | None = None,
+    ) -> None:
+        self.abi = abi
+        self.aliases = aliases
+        self.row_ids = row_ids
+        self._invoke_row = invoke_row
+        self.default_winner_row_id = default_winner_row_id
+        self._close_fn = close_fn
+
+    def invoke(self, addresses: list[int], row_id: str, threads: int) -> None:
+        self._invoke_row(addresses, row_id, threads)
+
+    def close(self) -> None:
+        if self._close_fn is not None:
+            self._close_fn()
+
+
+def _compile_cimeas_callable(
+    header: Mapping[str, Any],
+    payload: bytes,
+    *,
+    case: Any,
+    profile: TargetProfile,
+    threads: int,
+    work_dir: Path,
+    requested_family: str | None = None,
+    library: str | Path | None = None,
+    configuration: Mapping[str, Any] | None = None,
+) -> tuple[CompiledCimeasCallable, str | None, dict[str, str]]:
+    """Compile a verified CIMEAS1 payload via runtime/weft, weft_core 0.2.0, or C11 host.c."""
+    build_dir = work_dir / "cimeas_build"
+    build_dir.mkdir(parents=True, exist_ok=True)
+
+    # Check if installed product library exposes a runtime('weft') measured loader hook.
+    if library is not None and Path(library).is_file():
+        try:
+            from compilerinfra import Compiler
+
+            with Compiler(library, configuration) as comp:
+                rt_mod = comp.runtime("weft")
+            loader = getattr(rt_mod, "load_measured_callable", None)
+            if callable(loader):
+                family, structures, row_ids, default_winner = _extract_decisions_and_rows(
+                    header, None, requested_family
+                )
+                loaded = loader(
+                    header=header,
+                    payload=payload,
+                    case=case,
+                    profile=profile.name,
+                    threads=threads,
+                    work_dir=build_dir,
+                )
+                return loaded, family, structures
+        except Exception:
+            pass
+
+    try:
+        payload_doc = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("CIMEAS1 payload must be UTF-8 JSON for exits/weft") from exc
+    if not isinstance(payload_doc, dict):
+        raise ValueError("CIMEAS1 JSON payload must be an object")
+
+    family, structures, row_ids, default_winner = _extract_decisions_and_rows(
+        header, payload_doc, requested_family
+    )
+    aliases = dict(payload_doc.get("arguments") or {})
+
+    # Submode A: task.weftir (+ optional host.c) compiled through weft_core 0.2.0
+    weftir_text = payload_doc.get("task.weftir") or payload_doc.get("weftir")
+    host_c_text = payload_doc.get("host.c") or payload_doc.get("host_c") or payload_doc.get("c_source")
+
+    if isinstance(weftir_text, str) and weftir_text.strip():
+        from weft_core import compiler as weft_compiler
+        from weft_core.artifact import NativeArtifact
+        from weft_core.cpu import target as weft_cpu_target
+        from weft_core.launcher import single_instance_abi
+        from weft_core.options import WeftOptions, X86Options
+        from weft_core.toolchain import Toolchain
+
+        cpu_target = (
+            weft_cpu_target("native")
+            if platform.machine() == profile.architecture
+            else weft_cpu_target(
+                "x86-avx2"
+                if profile.architecture == "x86_64"
+                else (
+                    profile.name.split("-")[0]
+                    if profile.name.split("-")[0] in {"sg2044", "k1"}
+                    else ("k3-a100" if profile.name.startswith("k3-a100") else "k3-x100")
+                )
+            )
+        )
+        option_cls = X86Options if cpu_target.arch == "x86_64" else WeftOptions
+        raw_opts = dict(payload_doc.get("weft_options") or {})
+        raw_opts.setdefault("num_cpu_threads", threads)
+        if cpu_target.arch == "riscv64" and raw_opts.get("matrix_extension", "auto") == "auto":
+            raw_opts["matrix_extension"] = cpu_target.matrix_extension
+        opts = option_cls(**raw_opts)
+        mod = weft_compiler.parse_module(weftir_text)
+        lowered, report = weft_compiler.lower(mod, {**asdict(cpu_target), **asdict(opts)})
+        emitted = weft_compiler.emit(lowered)
+        report["pipeline"].extend(emitted["compilation"]["pipeline"])
+        emitted_abi = emitted["kernel"] if cpu_target.arch == "x86_64" else emitted["kernels"][0]
+        emitted_src = emitted["llvm_ir"] if cpu_target.arch == "x86_64" else emitted["intrinsic_c"]
+
+        if not isinstance(host_c_text, str) or not host_c_text.strip():
+            metadata_dict = {
+                **asdict(opts),
+                "target": cpu_target,
+                "producer": "tilelang",
+                "kernel_abi": emitted_abi,
+                "single_instance_abi": single_instance_abi(emitted_abi),
+                "compilation": report,
+                "source_bindings": opts.meta,
+                "source_storage": payload_doc.get("source_storage", {}),
+                "source_tensors": payload_doc.get("source_tensors", {}),
+                "launch_args": [
+                    a["name"]
+                    for a in emitted_abi["arguments"]
+                    if not a["name"].startswith("__triton_")
+                ],
+                "num_cpu_threads": threads,
+            }
+            tc = Toolchain.resolve(payload_doc.get("toolchain") or {}, cpu_target)
+            so_bytes = tc.compile(emitted_src, metadata_dict, cpu_target, str(build_dir))
+            native_art = NativeArtifact.create(
+                so_bytes,
+                SimpleNamespace(**metadata_dict),
+                {
+                    "weftir": weftir_text,
+                    "x86ir" if cpu_target.arch == "x86_64" else "riscvir": str(lowered),
+                    "llir" if cpu_target.arch == "x86_64" else "c": emitted_src,
+                },
+            )
+            art_dir = build_dir / "native_artifact"
+            art_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(native_art.library, art_dir / "kernel.so")
+            native_art.write_metadata(art_dir)
+            lib = ctypes.CDLL(str(art_dir / "kernel.so"), mode=os.RTLD_LOCAL)
+            single_abi = metadata_dict["single_instance_abi"]
+            entry_fn = _bind_typed_ctypes_entry(lib, single_abi)
+
+            def invoke_weft_native(addrs: list[int], _rid: str, _nthreads: int) -> None:
+                entry_fn(addrs)
+
+            return (
+                CompiledCimeasCallable(
+                    abi=single_abi,
+                    aliases=aliases,
+                    row_ids=row_ids,
+                    invoke_row=invoke_weft_native,
+                    default_winner_row_id=default_winner,
+                ),
+                family,
+                structures,
+            )
+
+        # Link emitted task kernel + host.c together
+        task_file = build_dir / ("task.ll" if cpu_target.arch == "x86_64" else "task.c")
+        host_file = build_dir / "host.c"
+        so_file = build_dir / "libprogram.so"
+        task_file.write_text(emitted_src, encoding="utf-8")
+        host_file.write_text(host_c_text, encoding="utf-8")
+        cc_cmd, extra_ldflags = resolve_clean_compiler(cxx=False)
+        omp_flags = ["-fopenmp"] if "omp" in host_c_text else []
+        cmd = [
+            *cc_cmd,
+            "-O3",
+            "-ffp-contract=fast",
+            "-fPIC",
+            "-shared",
+            *omp_flags,
+            str(task_file),
+            str(host_file),
+            "-lm",
+            *extra_ldflags,
+            "-o",
+            str(so_file),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Failed to compile task.weftir + host.c ({proc.returncode}): {proc.stderr}"
+            )
+        abi = dict(payload_doc.get("abi") or _default_abi_for_case(case))
+        lib = ctypes.CDLL(str(so_file), mode=os.RTLD_LOCAL)
+        invoker = _build_library_invoker(lib, abi, payload_doc, row_ids)
+        return (
+            CompiledCimeasCallable(
+                abi=abi,
+                aliases=aliases,
+                row_ids=row_ids,
+                invoke_row=invoker,
+                default_winner_row_id=default_winner,
+            ),
+            family,
+            structures,
+        )
+
+    # Submode B: host.c / c_source + abi
+    if isinstance(host_c_text, str) and host_c_text.strip():
+        host_file = build_dir / "host.c"
+        so_file = build_dir / "libhost.so"
+        host_file.write_text(host_c_text, encoding="utf-8")
+        cc_cmd, extra_ldflags = resolve_clean_compiler(cxx=False)
+        omp_flags = ["-fopenmp"] if ("#include <omp.h>" in host_c_text or "#pragma omp" in host_c_text) else []
+        cmd = [
+            *cc_cmd,
+            "-O3",
+            "-ffp-contract=fast",
+            "-std=gnu11",
+            "-fPIC",
+            "-shared",
+            *omp_flags,
+            str(host_file),
+            "-lm",
+            *extra_ldflags,
+            "-o",
+            str(so_file),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(f"Failed to compile host.c ({proc.returncode}): {proc.stderr}")
+        abi = dict(payload_doc.get("abi") or _default_abi_for_case(case))
+        lib = ctypes.CDLL(str(so_file), mode=os.RTLD_LOCAL)
+        invoker = _build_library_invoker(lib, abi, payload_doc, row_ids)
+        return (
+            CompiledCimeasCallable(
+                abi=abi,
+                aliases=aliases,
+                row_ids=row_ids,
+                invoke_row=invoker,
+                default_winner_row_id=default_winner,
+            ),
+            family,
+            structures,
+        )
+
+    raise ValueError(
+        "Unsupported CIMEAS1 JSON payload: expected 'task.weftir' and/or 'host.c' with 'abi'"
+    )
+
+
+def _bind_typed_ctypes_entry(
+    lib: ctypes.CDLL,
+    abi: Mapping[str, Any],
+    symbol_override: str | None = None,
+) -> Callable[[list[int]], None]:
+    """Bind a typed C entry declaration (`void entry(...)`) to captured wb_fixture addresses."""
+    sym = symbol_override or str(abi["symbol"])
+    fn = getattr(lib, sym)
+    args_meta = list(abi["arguments"])
+    argtypes: list[Any] = []
+    kinds: list[tuple[str, Any]] = []
+    for arg in args_meta:
+        kind = arg["kind"]
+        if kind in ("pointer", "view"):
+            argtypes.append(ctypes.c_void_p)
+            kinds.append(("ptr", ctypes.c_void_p))
+        elif kind == "scalar":
+            sc_type = _CTYPE_BY_DTYPE.get(arg.get("dtype", "f32"), ctypes.c_float)
+            argtypes.append(sc_type)
+            kinds.append(("scalar", sc_type))
+        else:
+            raise ValueError(f"Unsupported ABI argument kind {kind!r}")
+    extra_count = len(abi.get("shape_parameters", ())) + sum(
+        len(a.get("shape", ())) for a in args_meta if a.get("strided")
+    )
+    for _ in range(extra_count):
+        argtypes.append(ctypes.c_size_t)
+        kinds.append(("scalar", ctypes.c_size_t))
+    fn.argtypes = argtypes
+    fn.restype = None
+
+    def call_typed(addresses: list[int]) -> None:
+        c_args: list[Any] = []
+        for idx, (kind, ctype) in enumerate(kinds):
+            addr = addresses[idx]
+            if kind == "ptr":
+                c_args.append(ctypes.c_void_p(addr))
+            else:
+                c_args.append(ctype.from_address(addr).value)
+        fn(*c_args)
+
+    return call_typed
+
+
+def _build_library_invoker(
+    lib: ctypes.CDLL,
+    abi: Mapping[str, Any],
+    payload_doc: Mapping[str, Any],
+    row_ids: list[str],
+) -> Callable[[list[int], str, int], None]:
+    """Support row_dispatch (`int fn(void **args, int64_t row_idx, int threads)`), packed_args, or typed C ABIs."""
+    convention = payload_doc.get("calling_convention") or abi.get("calling_convention")
+    row_symbols = payload_doc.get("row_symbols") or abi.get("row_symbols")
+    row_index_map = {rid: idx for idx, rid in enumerate(row_ids)}
+
+    if isinstance(row_symbols, Mapping) and row_symbols:
+        per_row_fns = {
+            str(rid): _bind_typed_ctypes_entry(lib, abi, str(sym))
+            for rid, sym in row_symbols.items()
+        }
+
+        def call_by_symbol(addresses: list[int], rid: str, _threads: int) -> None:
+            per_row_fns[rid](addresses)
+
+        return call_by_symbol
+
+    dispatch_sym = payload_doc.get("dispatch_symbol") or abi.get("dispatch_symbol")
+    if convention == "row_dispatch" or dispatch_sym:
+        sym = str(dispatch_sym or abi["symbol"])
+        fn = getattr(lib, sym)
+        fn.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int64, ctypes.c_int]
+        fn.restype = ctypes.c_int
+
+        def call_row_dispatch(addresses: list[int], rid: str, threads: int) -> None:
+            n = len(addresses)
+            arr = (ctypes.c_void_p * n)(*addresses)
+            r_idx = row_index_map.get(rid, 0)
+            rc = fn(arr, ctypes.c_int64(r_idx), ctypes.c_int(threads))
+            if rc != 0:
+                raise RuntimeError(f"row_dispatch {sym!r} failed for row {rid!r} with code {rc}")
+
+        return call_row_dispatch
+
+    if convention == "packed_args":
+        sym = str(abi["symbol"])
+        fn = getattr(lib, sym)
+        fn.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        fn.restype = ctypes.c_int
+
+        def call_packed(addresses: list[int], _rid: str, _threads: int) -> None:
+            n = len(addresses)
+            arr = (ctypes.c_void_p * n)(*addresses)
+            rc = fn(arr)
+            if rc != 0:
+                raise RuntimeError(f"packed_args {sym!r} returned non-zero status {rc}")
+
+        return call_packed
+
+    typed_fn = _bind_typed_ctypes_entry(lib, abi)
+
+    def call_default_typed(addresses: list[int], _rid: str, _threads: int) -> None:
+        typed_fn(addresses)
+
+    return call_default_typed
+
+
+def _run_with_weft_bench_oracle(
+    case: Any,
+    *,
+    seed: int,
+    profile: TargetProfile,
+    target_settings: Mapping[str, Any],
+    compiled: CompiledCimeasCallable,
+    work_dir: Path,
+    session_body: Callable[[Callable[[str], None], Callable[[], None], Callable[[], None]], Any],
+) -> Any:
+    """Compile weft_bench's unmodified C++ fixture.so and execute `session_body` inside wb_fixture_session."""
+    from weft_bench.adapters.native import NATIVE, ggml_flags
+    from weft_bench.core import fixture_source
+    from weft_bench.inputs import Inputs, native_inputs
+    from weft_bench.libraries import weft_call
+    from weft_bench.types import Target
+    from weft_bench.workloads import configured_workload, ports
+
+    fixture_dir = work_dir / "oracle_fixture"
+    fixture_dir.mkdir(parents=True, exist_ok=True)
+
+    inputs = Inputs(seed=seed)
+    declared_ports = ports(case)
+    settings: dict[str, Any] = {
+        "target": {
+            "architecture": profile.architecture,
+            "march": profile.march,
+            "abi": profile.abi,
+            "vlen_bits": profile.vlen_bits,
+        },
+        "projection_activation_contracts": {
+            "q8_0": profile.q8_block32_contract,
+            "q8_1": profile.q8_block32_contract,
+            "q8_k": profile.q8_k_contract,
+        },
+        "quantization_contracts": {"q8_k": profile.q8_k_contract},
+        **dict(target_settings),
+    }
+    workload = configured_workload(case, settings)
+    files = inputs.materialize(fixture_dir / "inputs", declared_ports)
+    for item in files.values():
+        item["remote"] = item["path"]
+
+    abi_for_fixture = {**compiled.abi, "symbol": "jit_entry"}
+    call = weft_call("cimeas", case, workload, abi_for_fixture, compiled.aliases)
+    call = replace(call, includes=tuple(h for h in call.includes if h != "cimeas-kernel.h"))
+
+    cpp_code = fixture_source(
+        workload,
+        call,
+        abi_for_fixture,
+        native_inputs(inputs, files),
+        save_outputs=False,
+    )
+    cpp_path = fixture_dir / "fixture.cpp"
+    so_path = fixture_dir / "fixture.so"
+    cpp_path.write_text(cpp_code, encoding="utf-8")
+
+    cxx_cmd, extra_ldflags = resolve_clean_compiler(cxx=True)
+    needs_ggml = case.family in ("vec_dot", "quantize", "dequantize", "projection", "ime", "amx_tile")
+    inc_flags: list[str] = []
+    lib_flags: list[str] = []
+    if needs_ggml:
+        dummy_target = Target(profile.name, settings, {})
+        inc_flags, lib_flags = ggml_flags(dummy_target)
+
+    build_cmd = [
+        *cxx_cmd,
+        "-O3",
+        "-ffp-contract=fast",
+        "-std=c++17",
+        "-shared",
+        "-fPIC",
+        *workload.defines,
+        *inc_flags,
+        f"-I{NATIVE}",
+        f"-I{fixture_dir}",
+        str(cpp_path),
+        *lib_flags,
+        *extra_ldflags,
+        "-lm",
+        "-pthread",
+        "-o",
+        str(so_path),
+    ]
+    proc = subprocess.run(build_cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Failed to compile weft_bench oracle fixture ({proc.returncode}): {proc.stderr}"
+        )
+
+    fixture = ctypes.CDLL(str(so_path))
+    ptr = ctypes.c_void_p
+    launch_cb_t = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ptr))
+    session_cb_t = ctypes.CFUNCTYPE(ctypes.c_int, ptr)
+    fixture.wb_fixture_session.argtypes = [session_cb_t, ctypes.c_char_p, ctypes.c_size_t]
+    fixture.wb_fixture_session.restype = ctypes.c_int
+    fixture.wb_fixture_invoke.argtypes = [ptr, launch_cb_t, ctypes.c_char_p, ctypes.c_size_t]
+    fixture.wb_fixture_invoke.restype = ctypes.c_int
+    fixture.wb_fixture_action.argtypes = [ptr, ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t]
+    fixture.wb_fixture_action.restype = ctypes.c_int
+
+    arg_Specs: list[tuple[str, Any]] = []
+    for arg in abi_for_fixture["arguments"]:
+        if arg["kind"] in ("pointer", "view"):
+            arg_Specs.append(("ptr", ctypes.c_void_p))
+        else:
+            arg_Specs.append(("scalar", _CTYPE_BY_DTYPE.get(arg.get("dtype", "f32"), ctypes.c_float)))
+    extra_scalars = len(abi_for_fixture.get("shape_parameters", ())) + sum(
+        len(a.get("shape", ())) for a in abi_for_fixture["arguments"] if a.get("strided")
+    )
+    for _ in range(extra_scalars):
+        arg_Specs.append(("scalar", ctypes.c_size_t))
+
+    err_buf = ctypes.create_string_buffer(4096)
+    outcome_box: dict[str, Any] = {}
+    failure_box: list[BaseException] = []
+
+    @session_cb_t
+    def _session(handle: int) -> int:
+        try:
+            captured_calls: list[list[int]] = []
+            retained_scalars: list[Any] = []
+
+            @launch_cb_t
+            def _capture(raw_addrs: Any) -> int:
+                call_addrs: list[int] = []
+                for i, (kind, ctype) in enumerate(arg_Specs):
+                    addr = int(raw_addrs[i] or 0)
+                    if kind == "scalar" and addr != 0:
+                        # Scalar addresses in wb_fixture_invoke point to jit_entry stack
+                        # parameters; snapshot them into session-owned ctypes storage.
+                        cell = ctype(ctype.from_address(addr).value)
+                        retained_scalars.append(cell)
+                        call_addrs.append(ctypes.addressof(cell))
+                    else:
+                        call_addrs.append(addr)
+                captured_calls.append(call_addrs)
+                return 0
+
+            if fixture.wb_fixture_invoke(handle, _capture, err_buf, len(err_buf)) != 0:
+                raise RuntimeError(err_buf.value.decode("utf-8", errors="replace"))
+            if not captured_calls:
+                raise RuntimeError("weft_bench fixture produced zero invocations")
+
+            def reset_oracle() -> None:
+                if fixture.wb_fixture_action(handle, 0, err_buf, len(err_buf)) != 0:
+                    raise RuntimeError(
+                        f"Oracle reset failed: {err_buf.value.decode('utf-8', errors='replace')}"
+                    )
+
+            def check_oracle() -> None:
+                if fixture.wb_fixture_action(handle, 1, err_buf, len(err_buf)) != 0:
+                    raise ValueError(
+                        f"Mathematical oracle check failed ({workload.correctness}): "
+                        f"{err_buf.value.decode('utf-8', errors='replace')}"
+                    )
+
+            def invoke_row(rid: str) -> None:
+                for addr_vec in captured_calls:
+                    compiled.invoke(addr_vec, rid, profile.threads)
+
+            outcome_box["value"] = session_body(invoke_row, reset_oracle, check_oracle)
+            return 0
+        except BaseException as exc:
+            failure_box.append(exc)
+            return 1
+
+    rc = fixture.wb_fixture_session(_session, err_buf, len(err_buf))
+    if rc != 0:
+        if failure_box:
+            raise failure_box[0]
+        raise RuntimeError(err_buf.value.decode("utf-8", errors="replace"))
+    return outcome_box["value"]
+
+
+def append_v3_records(
+    records_path: Path | str,
+    *,
+    batch: str,
+    split: str,
+    family: str,
+    receipts: list[dict[str, Any]],
+    protocol: Mapping[str, Any],
+    prediction: Mapping[str, Any] | None = None,
+    default_prediction: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Emit or append version-3 compilations & measurement_rows for compilerinfra-dev model-accuracy."""
+    target_path = Path(records_path)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    if target_path.is_file():
+        doc = json.loads(target_path.read_text(encoding="utf-8"))
+        if doc.get("version") != 3:
+            raise ValueError(f"existing records file {str(target_path)!r} is not version 3")
+    else:
+        doc = {"version": 3, "compilations": [], "rows": []}
+
+    new_rows = measurement_rows(batch, split, family, receipts, protocol=dict(protocol))
+
+    if prediction is not None and default_prediction is not None:
+        comp_entry = {
+            "batch": batch,
+            "family": family,
+            "prediction": dict(prediction),
+            "default_prediction": dict(default_prediction),
+        }
+        cid = prediction.get("compilation_id")
+        doc["compilations"] = [
+            c
+            for c in doc["compilations"]
+            if not (c.get("batch") == batch and c.get("prediction", {}).get("compilation_id") == cid)
+        ]
+        doc["compilations"].append(comp_entry)
+
+    replaced_keys = {(r["batch"], r["candidate"], str(r["row_id"])) for r in new_rows}
+    doc["rows"] = [
+        r
+        for r in doc["rows"]
+        if (r.get("batch"), r.get("candidate"), str(r.get("row_id"))) not in replaced_keys
+    ]
+    doc["rows"].extend(new_rows)
+    target_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    return doc
+
+
+def measure(request: Mapping[str, Any]) -> dict[str, Any]:
+    """CompilerInfra 0.6.0 Scope.measure entry point for tilelang_weft."""
+    if not isinstance(request, Mapping):
+        raise TypeError("measure(request) expects a request mapping")
+    workload = request.get("workload")
+    if not isinstance(workload, Mapping):
+        raise ValueError("request['workload'] must be a mapping")
+
+    env_dict = validate_local_execution(request, workload)
+
+    target_name = normalize_target_name(
+        str(workload.get("target") or workload.get("profile") or env_dict.get("target") or "x86-1t")
+    )
+    profile = get_target_profile(target_name)
+    threads = int(workload.get("threads", profile.threads))
+    if threads < 1:
+        raise ValueError(f"threads must be >= 1, got {threads}")
+    profile = replace(profile, threads=threads)
+
+    output_dir = validate_safe_output_path(
+        profile,
+        request["output_dir"],
+        host_arch=workload.get("host_arch"),
+        enforce=bool(workload.get("enforce_storage_policy", False)),
+        extra_paths=(
+            (workload["workspace"],)
+            if isinstance(workload.get("workspace"), (str, Path))
+            else ()
+        ),
+    )
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    pinned_cpus = bind_homogeneous_cpus(
+        profile,
+        workload.get("cpus"),
+        bind_fn=request.get("_bind_cpus_hook"),
+        ai_thread_path=Path(workload.get("ai_thread_path", "/proc/set_ai_thread")),
+        host_arch=workload.get("host_arch"),
+    )
+
+    case, split, resolved_shape, seed = _resolve_case_and_shape(workload, profile)
+    shape_tag = "_".join(f"{k}{v}" for k, v in sorted(resolved_shape.items()))
+    batch = str(workload.get("batch") or f"{profile.name}:{case.name}:{shape_tag}:s{seed}")
+
+    warmup = int(workload.get("warmup", 3))
+    samples = int(workload.get("samples", 5))
+    min_batch_ms = max(MIN_TIMED_BATCH_MS, float(workload.get("min_batch_ms", MIN_TIMED_BATCH_MS)))
+    batch_ms = workload.get("batch_ms")
+    cache_mode = str(workload.get("cache", "reuse"))
+
+    artifact_file = request.get("artifact_file") or workload.get("artifact_file")
+    auto_prediction: dict[str, Any] | None = None
+
+    # When called without artifact_file, compile_measured via installed Compiler if root_ir is supplied.
+    if artifact_file is None and request.get("library") and (
+        workload.get("root_ir") is not None or workload.get("root_ir_file") is not None
+    ):
+        from compilerinfra import Compiler
+
+        root_bytes = (
+            Path(workload["root_ir_file"]).read_bytes()
+            if workload.get("root_ir_file")
+            else (
+                workload["root_ir"]
+                if isinstance(workload["root_ir"], bytes)
+                else str(workload["root_ir"]).encode("utf-8")
+            )
+        )
+        with Compiler(request["library"], request.get("configuration")) as comp:
+            pkg_bytes, auto_prediction = comp.compile_measured(
+                root_bytes, exit=str(workload.get("exit", "weft"))
+            )
+        generated_cimeas = output_dir / "compiled.cimeas"
+        generated_cimeas.write_bytes(pkg_bytes)
+        artifact_file = str(generated_cimeas)
+
+    if artifact_file is None:
+        raise ValueError(
+            "measure(request) requires 'artifact_file' (*.cimeas from compilation_id) "
+            "or 'root_ir'/'root_ir_file' with an installed 'library'"
+        )
+
+    verify_library = request.get("library") if workload.get("verify_library", True) else None
+    if verify_library is not None and not Path(verify_library).is_file():
+        raise FileNotFoundError(f"Compiler library not found: {verify_library}")
+
+    header, payload = unpack_and_verify_cimeas(
+        artifact_file,
+        library=verify_library,
+        configuration=request.get("configuration"),
+        expected_exit=workload.get("exit"),
+        expected_root_sha256=workload.get("root_sha256"),
+        compiler_factory=request.get("_compiler_factory"),
+    )
+
+    compiled, family, structures = _compile_cimeas_callable(
+        header,
+        payload,
+        case=case,
+        profile=profile,
+        threads=threads,
+        work_dir=output_dir,
+        requested_family=workload.get("family"),
+        library=verify_library,
+        configuration=request.get("configuration"),
+    )
+
+    protocol_execution: dict[str, Any] = {
+        "device": "cpu",
+        "target": profile.name,
+        "cpus": list(pinned_cpus),
+        "threads": threads,
+        "warmup": warmup,
+        "sample_count": samples,
+        "cache": cache_mode,
+        "min_batch_ms": min_batch_ms,
+        "numerics": {
+            "q8_k": profile.q8_k_contract,
+            "q8_0": profile.q8_block32_contract,
+            "q8_1": profile.q8_block32_contract,
+            **dict(workload.get("numerics") or {}),
+        },
+    }
+    protocol: dict[str, Any] = {
+        **protocol_execution,
+        "exit": header["exit"],
+    }
+
+    forced_only_row = workload.get("row_id")
+    clock_ns = request.get("_clock_ns", time.perf_counter_ns)
+
+    try:
+        def execute_session(
+            invoke_row: Callable[[str], None],
+            reset_oracle: Callable[[], None],
+            check_oracle: Callable[[], None],
+        ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
+            row_ids = list(compiled.row_ids)
+            if forced_only_row is not None and str(forced_only_row) not in row_ids:
+                raise ValueError(
+                    f"requested row_id {forced_only_row!r} is outside legal row domain {row_ids}"
+                )
+
+            # Verify correctness on every legal row and discover the automatic winner row.
+            if compiled.default_winner_row_id in row_ids:
+                winner_row_id = str(compiled.default_winner_row_id)
+                reset_oracle()
+                invoke_row(winner_row_id)
+                check_oracle()
+            elif len(row_ids) == 1:
+                winner_row_id = row_ids[0]
+                reset_oracle()
+                invoke_row(winner_row_id)
+                check_oracle()
+            else:
+                probe_medians: dict[str, float] = {}
+                for rid in row_ids:
+                    reset_oracle()
+                    invoke_row(rid)
+                    check_oracle()
+                    probe = sample_adaptive_batches(
+                        lambda r=rid: invoke_row(r),
+                        warmup=1,
+                        samples=2,
+                        min_batch_ms=min_batch_ms,
+                        clock_ns=clock_ns,
+                    )
+                    probe_medians[rid] = probe["median_ms"]
+                winner_row_id = min(row_ids, key=lambda r: probe_medians[r])
+
+            planned_runs: list[tuple[str, str]] = [("automatic", winner_row_id)]
+            if forced_only_row is not None:
+                if str(forced_only_row) != winner_row_id:
+                    planned_runs.append(("forced", str(forced_only_row)))
+            else:
+                for rid in row_ids:
+                    if rid != winner_row_id:
+                        planned_runs.append(("forced", rid))
+
+            receipts: list[dict[str, Any]] = []
+            measurements_out: list[dict[str, Any]] = []
+
+            for mode, rid in planned_runs:
+                timing = sample_adaptive_batches(
+                    lambda r=rid: invoke_row(r),
+                    warmup=warmup,
+                    samples=samples,
+                    min_batch_ms=min_batch_ms,
+                    batch_ms=batch_ms,
+                    clock_ns=clock_ns,
+                )
+                # Re-verify mathematical oracle on fresh poisoned output after timing.
+                reset_oracle()
+                invoke_row(rid)
+                check_oracle()
+
+                runtime_identity = {
+                    "compilation_id": header["compilation_id"],
+                    "compiler_candidate": header["compiler_candidate"],
+                    "package_sha256": header["package_sha256"],
+                    "structures": dict(structures),
+                    "row_id": rid,
+                    "row_selection": mode,
+                    "exit": header["exit"],
+                    "target": profile.name,
+                }
+                selection = {
+                    "runtime_identity": runtime_identity,
+                    "artifact_sha256": header["artifact_sha256"],
+                }
+                receipt = timed_receipt(
+                    uuid4().hex,
+                    selection,
+                    timing["samples_ms"],
+                    execution=protocol_execution,
+                )
+                verdict = check_protocol(protocol, receipt)
+                if not verdict["comparable"]:
+                    raise ValueError(
+                        f"check_protocol failed for ({rid}, {mode}): {verdict['mismatches']}"
+                    )
+                receipts.append(receipt)
+                measurements_out.append(
+                    {
+                        "case": case.name,
+                        "shape": dict(resolved_shape),
+                        "split": split,
+                        "status": "passed",
+                        "row_id": rid,
+                        "row_selection": mode,
+                        "winner": mode == "automatic",
+                        "artifact_sha256": header["artifact_sha256"],
+                        "package_sha256": header["package_sha256"],
+                        "runtime_identity": runtime_identity,
+                        "measured_ns": timing["median_ms"] * 1e6,
+                        "calibrated_repeat": timing["calibrated_repeat"],
+                        "sample_repeats": timing["sample_repeats"],
+                        "measurement_receipt": receipt,
+                        "protocol_check": verdict,
+                    }
+                )
+            return winner_row_id, receipts, measurements_out
+
+        winner_row_id, receipts, measurements_list = _run_with_weft_bench_oracle(
+            case,
+            seed=seed,
+            profile=profile,
+            target_settings=workload.get("target_settings") or env_dict,
+            compiled=compiled,
+            work_dir=output_dir,
+            session_body=execute_session,
+        )
+    finally:
+        compiled.close()
+
+    rows_out: list[dict[str, Any]] = []
+    if family is not None and forced_only_row is None:
+        rows_out = measurement_rows(batch, split, family, receipts, protocol=protocol)
+
+    records_file = workload.get("records_file") or request.get("records_file")
+    if records_file and family is not None and forced_only_row is None:
+        pred = workload.get("prediction") or auto_prediction
+        default_pred = workload.get("default_prediction")
+        append_v3_records(
+            records_file,
+            batch=batch,
+            split=split,
+            family=family,
+            receipts=receipts,
+            protocol=protocol,
+            prediction=pred,
+            default_prediction=default_pred,
+        )
+
+    summary = {
+        "directory": str(output_dir),
+        "exit_code": 0,
+        "target": profile.name,
+        "case": case.name,
+        "shape": dict(resolved_shape),
+        "split": split,
+        "batch": batch,
+        "family": family,
+        "winner_row_id": winner_row_id,
+        "protocol": protocol,
+        "measurements": measurements_list,
+        "rows": rows_out,
+        "records_file": str(Path(records_file).resolve()) if records_file else None,
+    }
+    (output_dir / "measurement-summary.json").write_text(
+        json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+    )
+    return summary
