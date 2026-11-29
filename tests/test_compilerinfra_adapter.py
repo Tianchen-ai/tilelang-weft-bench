@@ -866,3 +866,89 @@ void ci_gemm_bf16(const uint16_t *X, const uint16_t *W, float *Y) {
     assert res["split"] == "holdout"
     assert res["measurements"][0]["status"] == "passed"
 
+
+def test_c99_restrict_abi_types_in_cimeas_oracle_fixture(tmp_path: Path) -> None:
+    """Regression test: C99 `restrict` qualifiers in ABI `c_type` (emitted on riscv64 intrinsic_c) must compile cleanly in C++17 fixture.cpp."""
+    live_target = "sg2044" if platform.machine() == "riscv64" else "x86-1t"
+    cfg = {"exits": {"weft": {"options": {"profile": live_target}}}}
+    c_src = """
+#include <stddef.h>
+
+void ci_affine_restrict(const float *restrict X, float *restrict Y, float scale, float bias) {
+  for (size_t i = 0; i < 4111u; ++i) {
+    Y[i] = X[i] * scale + bias;
+  }
+}
+"""
+    payload = json.dumps(
+        {
+            "host.c": c_src,
+            "abi": {
+                "symbol": "ci_affine_restrict",
+                "declaration": "void ci_affine_restrict(const float *restrict X, float *restrict Y, float scale, float bias);",
+                "arguments": [
+                    {
+                        "name": "X",
+                        "kind": "pointer",
+                        "c_type": "const float *restrict",
+                        "dtype": "f32",
+                        "encoding": "dense.f32",
+                        "shape": [4111],
+                        "access": "read",
+                    },
+                    {
+                        "name": "Y",
+                        "kind": "pointer",
+                        "c_type": "float *restrict",
+                        "dtype": "f32",
+                        "encoding": "dense.f32",
+                        "shape": [4111],
+                        "access": "write",
+                    },
+                    {"name": "scale", "kind": "scalar", "c_type": "float", "dtype": "f32"},
+                    {"name": "bias", "kind": "scalar", "c_type": "float", "dtype": "f32"},
+                ],
+                "shape_parameters": [],
+            },
+        }
+    ).encode("utf-8")
+    pkg_path = tmp_path / "affine_restrict.cimeas"
+    pkg_path.write_bytes(
+        pack_cimeas(
+            {
+                "compilation_id": "cid_restrict_regression",
+                "compiler_candidate": "c0",
+                "decisions": [{"family": "weft::vector-schedule", "structure": "rvv-lmul2", "rows": ["r0"]}],
+                "root_sha256": _DUMMY_ROOT_SHA,
+                "exit": "weft",
+                "configuration": cfg,
+                "fingerprint": _DUMMY_FINGERPRINT,
+            },
+            payload,
+        )
+    )
+
+    out_dir = tmp_path / "out_restrict"
+    res = measure(
+        {
+            "candidate": "base",
+            "configuration": cfg,
+            "artifact_file": str(pkg_path),
+            "output_dir": str(out_dir),
+            "workload": {
+                "split_case": "holdout_affine_4111",
+                "target": live_target,
+                "warmup": 1,
+                "samples": 3,
+                "verify_library": False,
+            },
+            "_bind_cpus_hook": lambda _: None,
+        }
+    )
+    assert res["exit_code"] == 0
+    assert res["split"] == "holdout"
+    assert res["measurements"][0]["status"] == "passed"
+    generated_fixture = (out_dir / "oracle_fixture" / "fixture.cpp").read_text(encoding="utf-8")
+    assert "*restrict" not in generated_fixture
+
+

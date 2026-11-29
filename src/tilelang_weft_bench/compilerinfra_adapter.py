@@ -974,7 +974,20 @@ def _run_with_weft_bench_oracle(
     for item in files.values():
         item["remote"] = item["path"]
 
-    abi_for_fixture = {**compiled.abi, "symbol": "jit_entry"}
+    sanitized_arguments = [
+        {
+            **dict(a),
+            "c_type": re.sub(
+                r"\b(?:restrict|__restrict|__restrict__)\b", "", str(a["c_type"])
+            ).strip(),
+        }
+        for a in compiled.abi["arguments"]
+    ]
+    abi_for_fixture = {
+        **compiled.abi,
+        "symbol": "jit_entry",
+        "arguments": sanitized_arguments,
+    }
     call = weft_call("cimeas", case, workload, abi_for_fixture, compiled.aliases)
     call = replace(call, includes=tuple(h for h in call.includes if h != "cimeas-kernel.h"))
 
@@ -1002,6 +1015,7 @@ def _run_with_weft_bench_oracle(
         "-O3",
         "-ffp-contract=fast",
         "-std=c++17",
+        "-Drestrict=__restrict__",
         "-shared",
         "-fPIC",
         *workload.defines,
