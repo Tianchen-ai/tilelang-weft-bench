@@ -20,7 +20,7 @@
     },
     "implementations": {
       "tilelang": {
-        "factory": "weft_bench.adapters.triton_jit:TileLangJitAdapter",
+        "factory": "tilelang_weft_bench.v2_adapter:TileLangV2Adapter",
         "python": "/opt/tilelang-v2/bin/python",
         "toolchain": {}
       }

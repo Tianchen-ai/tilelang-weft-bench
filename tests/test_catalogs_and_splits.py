@@ -156,6 +156,11 @@ def test_weft_bench_apply_catalog_and_cli_compatibility(tmp_path: Path) -> None:
     mod_file = pkg_root / "tilelang" / "kernels" / "linear.py"
     mod_file.write_text("def blocked_matmul(): pass\n", encoding="utf-8")
 
+    saved_tilelang = {
+        mod_name: sys.modules.pop(mod_name)
+        for mod_name in list(sys.modules)
+        if mod_name == "tilelang" or mod_name.startswith("tilelang.")
+    }
     sys.path.insert(0, str(pkg_root))
     importlib.invalidate_caches()
     try:
@@ -166,6 +171,7 @@ def test_weft_bench_apply_catalog_and_cli_compatibility(tmp_path: Path) -> None:
         for mod_name in list(sys.modules):
             if mod_name == "tilelang" or mod_name.startswith("tilelang."):
                 sys.modules.pop(mod_name, None)
+        sys.modules.update(saved_tilelang)
         importlib.invalidate_caches()
 
     with pytest.raises(ValueError):

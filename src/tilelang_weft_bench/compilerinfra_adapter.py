@@ -940,19 +940,22 @@ def _run_with_weft_bench_oracle(
     compiled: CompiledCimeasCallable,
     work_dir: Path,
     session_body: Callable[[Callable[[str], None], Callable[[], None], Callable[[], None]], Any],
+    inputs_obj: Any = None,
+    binding_options: Mapping[str, Any] | None = None,
+    fixture_cache_dir: Path | None = None,
+    save_outputs: bool = False,
+    eviction_bytes: int = 0,
 ) -> Any:
     """Compile weft_bench's unmodified C++ fixture.so and execute `session_body` inside wb_fixture_session."""
     from weft_bench.adapters.native import NATIVE, ggml_flags
+    from weft_bench.adapters.persistent import persistent_inputs
     from weft_bench.core import fixture_source
     from weft_bench.inputs import Inputs, native_inputs
     from weft_bench.libraries import weft_call
     from weft_bench.types import Target
     from weft_bench.workloads import configured_workload, ports
 
-    fixture_dir = work_dir / "oracle_fixture"
-    fixture_dir.mkdir(parents=True, exist_ok=True)
-
-    inputs = Inputs(seed=seed)
+    inputs = inputs_obj if inputs_obj is not None else Inputs(seed=seed)
     declared_ports = ports(case)
     settings: dict[str, Any] = {
         "target": {
@@ -961,6 +964,7 @@ def _run_with_weft_bench_oracle(
             "abi": profile.abi,
             "vlen_bits": profile.vlen_bits,
         },
+        "threads": profile.threads,
         "projection_activation_contracts": {
             "q8_0": profile.q8_block32_contract,
             "q8_1": profile.q8_block32_contract,
@@ -970,9 +974,6 @@ def _run_with_weft_bench_oracle(
         **dict(target_settings),
     }
     workload = configured_workload(case, settings)
-    files = inputs.materialize(fixture_dir / "inputs", declared_ports)
-    for item in files.values():
-        item["remote"] = item["path"]
 
     sanitized_arguments = [
         {
@@ -988,52 +989,116 @@ def _run_with_weft_bench_oracle(
         "symbol": "jit_entry",
         "arguments": sanitized_arguments,
     }
-    call = weft_call("cimeas", case, workload, abi_for_fixture, compiled.aliases)
-    call = replace(call, includes=tuple(h for h in call.includes if h != "cimeas-kernel.h"))
-
-    cpp_code = fixture_source(
-        workload,
-        call,
-        abi_for_fixture,
-        native_inputs(inputs, files),
-        save_outputs=False,
-    )
-    cpp_path = fixture_dir / "fixture.cpp"
-    so_path = fixture_dir / "fixture.so"
-    cpp_path.write_text(cpp_code, encoding="utf-8")
+    opts_map = dict(binding_options or {})
+    p_inputs = list(opts_map.get("persistent_inputs") or [])
+    p_providers = dict(opts_map.get("persistent_providers") or {})
+    packing = ""
+    packed: dict[str, str] = {}
+    extra_call_includes: tuple[str, ...] = ()
+    if p_inputs:
+        workload, packing, packed, packed_details = persistent_inputs(
+            case, workload, abi_for_fixture, p_inputs, compiled.aliases, p_providers
+        )
+        if any(p.get("provider") == "ggml-model-default/AMX" for p in packed_details):
+            extra_call_includes = ("projection_reference.h",)
+            workload = replace(
+                workload, defines=(*workload.defines, "-DWB_GGML_MODEL_WEIGHTS=1")
+            )
 
     cxx_cmd, extra_ldflags = resolve_clean_compiler(cxx=True)
-    needs_ggml = case.family in ("vec_dot", "quantize", "dequantize", "projection", "ime", "amx_tile")
+    needs_ggml = (
+        case.family in ("vec_dot", "quantize", "dequantize", "projection", "ime", "amx_tile")
+        or bool(extra_call_includes)
+    )
     inc_flags: list[str] = []
     lib_flags: list[str] = []
     if needs_ggml:
         dummy_target = Target(profile.name, settings, {})
         inc_flags, lib_flags = ggml_flags(dummy_target)
 
-    build_cmd = [
-        *cxx_cmd,
-        "-O3",
-        "-ffp-contract=fast",
-        "-std=c++17",
-        "-Drestrict=__restrict__",
-        "-shared",
-        "-fPIC",
-        *workload.defines,
-        *inc_flags,
-        f"-I{NATIVE}",
-        f"-I{fixture_dir}",
-        str(cpp_path),
-        *lib_flags,
-        *extra_ldflags,
-        "-lm",
-        "-pthread",
-        "-o",
-        str(so_path),
-    ]
-    proc = subprocess.run(build_cmd, capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"Failed to compile weft_bench oracle fixture ({proc.returncode}): {proc.stderr}"
+    if fixture_cache_dir is not None and not save_outputs:
+        cache_key_doc = {
+            "schema": "wb-oracle-fixture-v2",
+            "case": case.name,
+            "shape": dict(case.shape),
+            "seed": int(inputs.seed),
+            "parameters": dict(getattr(inputs, "parameters", {}) or {}),
+            "buffers": dict(getattr(inputs, "buffers", {}) or {}),
+            "abi_arguments": sanitized_arguments,
+            "shape_parameters": list(abi_for_fixture.get("shape_parameters") or ()),
+            "aliases": dict(compiled.aliases),
+            "persistent_inputs": p_inputs,
+            "persistent_providers": p_providers,
+            "defines": list(workload.defines),
+            "cxx": cxx_cmd,
+            "inc_flags": inc_flags,
+            "lib_flags": lib_flags,
+            "eviction_bytes": int(eviction_bytes),
+        }
+        digest = hashlib.sha256(
+            json.dumps(cache_key_doc, sort_keys=True).encode("utf-8")
+        ).hexdigest()[:24]
+        fixture_dir = Path(fixture_cache_dir) / f"{case.name}_{digest}"
+    else:
+        fixture_dir = work_dir / "oracle_fixture"
+    fixture_dir.mkdir(parents=True, exist_ok=True)
+
+    so_path = fixture_dir / "fixture.so"
+    ready_path = fixture_dir / "ready.json"
+    if not (fixture_cache_dir is not None and not save_outputs and so_path.is_file() and ready_path.is_file()):
+        files = inputs.materialize(fixture_dir / "inputs", declared_ports)
+        for item in files.values():
+            item["remote"] = item["path"]
+
+        call = weft_call("cimeas", case, workload, abi_for_fixture, compiled.aliases, packed or None)
+        cleaned_includes = tuple(h for h in call.includes if h != "cimeas-kernel.h")
+        call = replace(
+            call,
+            prepare=call.prepare + packing,
+            includes=(*cleaned_includes, *extra_call_includes),
+        )
+
+        cpp_code = fixture_source(
+            workload,
+            call,
+            abi_for_fixture,
+            native_inputs(inputs, files),
+            save_outputs=save_outputs,
+            eviction_bytes=int(eviction_bytes),
+        )
+        cpp_path = fixture_dir / "fixture.cpp"
+        cpp_path.write_text(cpp_code, encoding="utf-8")
+        tmp_so_path = fixture_dir / f"fixture.{os.getpid()}.so"
+
+        build_cmd = [
+            *cxx_cmd,
+            "-O3",
+            "-ffp-contract=fast",
+            "-std=c++17",
+            "-Drestrict=__restrict__",
+            "-shared",
+            "-fPIC",
+            *workload.defines,
+            *inc_flags,
+            f"-I{NATIVE}",
+            f"-I{fixture_dir}",
+            str(cpp_path),
+            *lib_flags,
+            *extra_ldflags,
+            "-lm",
+            "-pthread",
+            "-o",
+            str(tmp_so_path),
+        ]
+        proc = subprocess.run(build_cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Failed to compile weft_bench oracle fixture ({proc.returncode}): {proc.stderr}"
+            )
+        tmp_so_path.replace(so_path)
+        ready_path.write_text(
+            json.dumps({"case": case.name, "shape": dict(case.shape)}) + "\n",
+            encoding="utf-8",
         )
 
     fixture = ctypes.CDLL(str(so_path))
@@ -1108,6 +1173,16 @@ def _run_with_weft_bench_oracle(
                     compiled.invoke(addr_vec, rid, profile.threads)
 
             outcome_box["value"] = session_body(invoke_row, reset_oracle, check_oracle)
+            if save_outputs:
+                prev_cwd = Path.cwd()
+                os.chdir(work_dir)
+                try:
+                    if fixture.wb_fixture_action(handle, 2, err_buf, len(err_buf)) != 0:
+                        raise RuntimeError(
+                            f"Oracle output save failed: {err_buf.value.decode('utf-8', errors='replace')}"
+                        )
+                finally:
+                    os.chdir(prev_cwd)
             return 0
         except BaseException as exc:
             failure_box.append(exc)
@@ -1413,6 +1488,7 @@ def measure(request: Mapping[str, Any]) -> dict[str, Any]:
                 )
             return winner_row_id, receipts, measurements_out
 
+        fixture_cache_raw = workload.get("fixture_cache_dir") or request.get("fixture_cache_dir")
         winner_row_id, receipts, measurements_list = _run_with_weft_bench_oracle(
             case,
             seed=seed,
@@ -1421,6 +1497,8 @@ def measure(request: Mapping[str, Any]) -> dict[str, Any]:
             compiled=compiled,
             work_dir=output_dir,
             session_body=execute_session,
+            binding_options=workload.get("binding_options"),
+            fixture_cache_dir=Path(fixture_cache_raw) if fixture_cache_raw else None,
         )
     finally:
         compiled.close()

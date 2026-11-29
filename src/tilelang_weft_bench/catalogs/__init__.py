@@ -20,7 +20,7 @@ from .profiles import (
 )
 
 CANDIDATE = "tilelang"
-FACTORY = "weft_bench.adapters.triton_jit:TileLangJitAdapter"
+FACTORY = "tilelang_weft_bench.v2_adapter:TileLangV2Adapter"
 ROOT = Path(__file__).parent
 
 
