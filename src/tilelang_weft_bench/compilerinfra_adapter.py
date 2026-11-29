@@ -1015,7 +1015,13 @@ def _compile_cimeas_callable(
         raw_opts.setdefault("num_cpu_threads", threads)
         if cpu_target.arch == "riscv64" and raw_opts.get("matrix_extension", "auto") == "auto":
             raw_opts["matrix_extension"] = cpu_target.matrix_extension
-        opts = option_cls(**raw_opts)
+        valid_opt_keys = set(getattr(option_cls, "__dataclass_fields__", {}).keys())
+        filtered_opts = (
+            {k: v for k, v in raw_opts.items() if k in valid_opt_keys}
+            if valid_opt_keys
+            else raw_opts
+        )
+        opts = option_cls(**filtered_opts)
         mod = weft_compiler.parse_module(weftir_text)
         lowered, report = weft_compiler.lower(mod, {**asdict(cpu_target), **asdict(opts)})
         emitted = weft_compiler.emit(lowered)
@@ -1526,20 +1532,21 @@ def _run_with_weft_bench_oracle(
         fixture_dir = work_dir / "oracle_fixture"
     fixture_dir.mkdir(parents=True, exist_ok=True)
 
+    call = weft_call("cimeas", case, workload, abi_for_fixture, compiled.aliases, packed or None)
+    cleaned_includes = tuple(h for h in call.includes if h != "cimeas-kernel.h")
+    call = replace(
+        call,
+        prepare=call.prepare + packing,
+        includes=(*cleaned_includes, *extra_call_includes),
+    )
+    needs_reset_each = bool(workload.reset or call.reset)
+
     so_path = fixture_dir / "fixture.so"
     ready_path = fixture_dir / "ready.json"
     if not (fixture_cache_dir is not None and not save_outputs and so_path.is_file() and ready_path.is_file()):
         files = inputs.materialize(fixture_dir / "inputs", declared_ports)
         for item in files.values():
             item["remote"] = item["path"]
-
-        call = weft_call("cimeas", case, workload, abi_for_fixture, compiled.aliases, packed or None)
-        cleaned_includes = tuple(h for h in call.includes if h != "cimeas-kernel.h")
-        call = replace(
-            call,
-            prepare=call.prepare + packing,
-            includes=(*cleaned_includes, *extra_call_includes),
-        )
 
         cpp_code = fixture_source(
             workload,
@@ -1673,7 +1680,8 @@ def _run_with_weft_bench_oracle(
                         for addr_vec in captured_calls:
                             compiled.invoke(addr_vec, rid, profile.threads)
 
-            invoke_row.batch = invoke_batch_row  # type: ignore[attr-defined]
+            invoke_row.batch = None if needs_reset_each else invoke_batch_row  # type: ignore[attr-defined]
+            invoke_row.needs_reset_each = needs_reset_each  # type: ignore[attr-defined]
 
             outcome_box["value"] = session_body(invoke_row, reset_oracle, check_oracle)
             if save_outputs:
@@ -1903,22 +1911,25 @@ def measure(request: Mapping[str, Any]) -> dict[str, Any]:
                 invoke_row(winner_row_id)
                 check_oracle()
             else:
+                needs_reset_each = bool(getattr(invoke_row, "needs_reset_each", False))
+                batch_cb = None if needs_reset_each else getattr(invoke_row, "batch", None)
                 probe_medians: dict[str, float] = {}
                 for rid in row_ids:
                     reset_oracle()
                     invoke_row(rid)
                     check_oracle()
-                    batch_cb = getattr(invoke_row, "batch", None)
                     probe = sample_adaptive_batches(
                         lambda r=rid: invoke_row(r),
                         invoke_batch_fn=(
                             (lambda cnt, r=rid: batch_cb(r, cnt))
-                            if callable(batch_cb)
+                            if callable(batch_cb) and not needs_reset_each
                             else None
                         ),
                         warmup=1,
                         samples=2,
                         min_batch_ms=min_batch_ms,
+                        reset_fn=reset_oracle if needs_reset_each else None,
+                        reset_each_call=needs_reset_each,
                         clock_ns=clock_ns,
                     )
                     probe_medians[rid] = probe["median_ms"]
@@ -1936,19 +1947,22 @@ def measure(request: Mapping[str, Any]) -> dict[str, Any]:
             receipts: list[dict[str, Any]] = []
             measurements_out: list[dict[str, Any]] = []
 
-            batch_cb = getattr(invoke_row, "batch", None)
+            needs_reset_each = bool(getattr(invoke_row, "needs_reset_each", False))
+            batch_cb = None if needs_reset_each else getattr(invoke_row, "batch", None)
             for mode, rid in planned_runs:
                 timing = sample_adaptive_batches(
                     lambda r=rid: invoke_row(r),
                     invoke_batch_fn=(
                         (lambda cnt, r=rid: batch_cb(r, cnt))
-                        if callable(batch_cb)
+                        if callable(batch_cb) and not needs_reset_each
                         else None
                     ),
                     warmup=warmup,
                     samples=samples,
                     min_batch_ms=min_batch_ms,
                     batch_ms=batch_ms,
+                    reset_fn=reset_oracle if needs_reset_each else None,
+                    reset_each_call=needs_reset_each,
                     clock_ns=clock_ns,
                 )
                 # Re-verify mathematical oracle on fresh poisoned output after timing.

@@ -952,3 +952,146 @@ void ci_affine_restrict(const float *restrict X, float *restrict Y, float scale,
     assert "*restrict" not in generated_fixture
 
 
+def test_standalone_weft_options_filtering_and_stateful_workload_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify standalone weft_options field filtering and stateful workload.reset handling in measure()."""
+    from dataclasses import replace as dc_replace
+    from weft_core import compiler as weft_compiler, dtypes as dt
+    from weft_core.diagnostics import SourceLocation
+    from weft_core.ir import IRBuilder
+    from weft_core.types import DomainType, LocalValueType, PointerType, ScalarType, emit_type
+    import weft_bench.workloads as wb_workloads
+    import tilelang_weft_bench.compilerinfra_adapter as adapter_mod
+
+    N = 64
+    builder = IRBuilder()
+    loc = SourceLocation("affine_opts.py", 1, 1)
+    sc_f32 = ScalarType(dt.f32)
+    sc_i1 = ScalarType(dt.i1)
+    ptr_f32 = PointerType(sc_f32)
+    tile_u32 = LocalValueType(ScalarType(dt.u32), (N,), (1,))
+    tile_i64 = LocalValueType(ScalarType(dt.i64), (N,), (1,))
+    tile_i1 = LocalValueType(sc_i1, (N,), (1,))
+    tile_f32 = LocalValueType(sc_f32, (N,), (1,))
+
+    body = builder.region((ptr_f32, ptr_f32, sc_f32, sc_f32), ("X", "Y", "scale", "bias"))
+    x_ptr, y_ptr, scale_val, bias_val = body.arguments
+    builder.emit(
+        body,
+        "weft_kernel.root_domain",
+        loc,
+        result_types=(DomainType("root", 0, -1, 0, "root", "exact"),),
+    )
+    (idx_u32,) = builder.emit(
+        body, "weft_kernel.iota", loc, result_types=(tile_u32,), attributes={"start": "0", "end": str(N)}
+    )
+    (offsets,) = builder.emit(body, "weft_kernel.widen", loc, operands=(idx_u32,), result_types=(tile_i64,))
+    (mask,) = builder.emit(
+        body, "weft_kernel.compare", loc, operands=(idx_u32, idx_u32), result_types=(tile_i1,), attributes={"predicate": '"eq"'}
+    )
+    (zero_f32,) = builder.emit(
+        body, "arith.constant", loc, result_types=(sc_f32,), attributes={"value": "0.0 : f32"}
+    )
+    (other_tile,) = builder.emit(body, "weft_kernel.select", loc, operands=(mask, zero_f32, zero_f32), result_types=(tile_f32,))
+    (scale_tile,) = builder.emit(body, "weft_kernel.select", loc, operands=(mask, scale_val, scale_val), result_types=(tile_f32,))
+    (bias_tile,) = builder.emit(body, "weft_kernel.select", loc, operands=(mask, bias_val, bias_val), result_types=(tile_f32,))
+    (loaded,) = builder.emit(
+        body, "weft_kernel.pointer_load", loc, operands=(x_ptr, offsets, mask, other_tile), result_types=(tile_f32,)
+    )
+    (scaled,) = builder.emit(
+        body, "weft_kernel.binary", loc, operands=(loaded, scale_tile), result_types=(tile_f32,), attributes={"kind": '"mul"'}
+    )
+    (out_tile,) = builder.emit(
+        body, "weft_kernel.binary", loc, operands=(scaled, bias_tile), result_types=(tile_f32,), attributes={"kind": '"add"'}
+    )
+    builder.emit(body, "weft_kernel.pointer_store", loc, operands=(y_ptr, offsets, mask, out_tile))
+    builder.emit(body, "weft_kernel.return", loc)
+
+    fn_op = builder.operation(
+        "weft_kernel.kernel",
+        loc,
+        attributes={
+            "sym_name": '"tilelang_affine_opts"',
+            "arg_names": '["X", "Y", "scale", "bias"]',
+            "arg_access": '["read", "write", "none", "none"]',
+            "arg_alias_sets": "array<i64: 1, 2, -1, -1>",
+            "strided_args": "[]",
+            "shape_symbols": "[]",
+            "source": '"affine_opts.py:1:1"',
+        },
+        regions=(body,),
+    )
+    ctx = weft_compiler.Context()
+    weftir_text = str(weft_compiler.create_module(ctx, "tilelang_affine_opts", [fn_op], type_encoder=emit_type))
+
+    live_target = "sg2044" if platform.machine() == "riscv64" else "x86-1t"
+    cfg = {"exits": {"weft": {"options": {"profile": live_target}}}}
+    payload = json.dumps({
+        "task.weftir": weftir_text,
+        "weft_options": {
+            "num_cpu_threads": 1,
+            "schedule_meta": {"tile_m": 16, "unroll": 4},
+            "contraction_backend": "native",
+            "m4_extra_metadata": "ignored",
+        },
+    }).encode("utf-8")
+    pkg_path = tmp_path / "affine_extra_opts.cimeas"
+    pkg_path.write_bytes(
+        pack_cimeas(
+            {
+                "compilation_id": "cid_extra_opts",
+                "compiler_candidate": "c_opts",
+                "decisions": [{"family": "weft::vector-schedule", "structure": "vec_m1", "rows": ["0"]}],
+                "root_sha256": _DUMMY_ROOT_SHA,
+                "exit": "weft",
+                "configuration": cfg,
+                "fingerprint": _DUMMY_FINGERPRINT,
+            },
+            payload,
+        )
+    )
+
+    # Spy on sample_adaptive_batches while injecting a stateful workload.reset
+    orig_configured = wb_workloads.configured_workload
+    orig_sample = adapter_mod.sample_adaptive_batches
+    observed_kwargs: list[dict[str, Any]] = []
+
+    def _stateful_workload(case_arg: Any, settings_arg: Any) -> Any:
+        wl = orig_configured(case_arg, settings_arg)
+        return dc_replace(wl, reset="(void)0;")
+
+    def _spy_sample(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        observed_kwargs.append(dict(kwargs))
+        return orig_sample(*args, **kwargs)
+
+    monkeypatch.setattr(wb_workloads, "configured_workload", _stateful_workload)
+    monkeypatch.setattr(adapter_mod, "sample_adaptive_batches", _spy_sample)
+
+    res = measure(
+        {
+            "candidate": "base",
+            "configuration": cfg,
+            "artifact_file": str(pkg_path),
+            "output_dir": str(tmp_path / "out_opts_reset"),
+            "workload": {
+                "op": "affine",
+                "shape": {"N": N},
+                "split": "calibration",
+                "target": live_target,
+                "warmup": 1,
+                "samples": 2,
+                "verify_library": False,
+            },
+            "_bind_cpus_hook": lambda _: None,
+        }
+    )
+    assert res["exit_code"] == 0
+    assert res["measurements"][0]["status"] == "passed"
+    assert len(observed_kwargs) == 1
+    assert observed_kwargs[0]["invoke_batch_fn"] is None
+    assert observed_kwargs[0]["reset_each_call"] is True
+    assert callable(observed_kwargs[0]["reset_fn"])
+
+
+
