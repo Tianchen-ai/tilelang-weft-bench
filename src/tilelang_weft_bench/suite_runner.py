@@ -4,24 +4,27 @@ from __future__ import annotations
 
 import argparse
 import copy
+import ctypes
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import platform
 import statistics
 import subprocess
 import sys
 import time
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
+from compilerinfra.measured import unpack as unpack_cimeas
 from compilerinfra.performance import accuracy as score_model_accuracy
 from weft_bench.adapters.native import NATIVE, ggml_flags
 from weft_bench.core import worker_source
 from weft_bench.inputs import Inputs, native_inputs
 from weft_bench.libraries import ggml_call
 from weft_bench.operators import get as get_operator
-from weft_bench.types import Measurement, Target
+from weft_bench.types import Measurement, Result, Target
 from weft_bench.workloads import configured_workload, ports
 
 from .catalogs import FACTORY, target_catalog
@@ -30,17 +33,22 @@ from .compilerinfra_adapter import (
     MIN_TIMED_BATCH_MS,
     bind_homogeneous_cpus,
     measure as measure_cimeas,
+    prepare_omp_shim,
     resolve_clean_compiler,
+    unpinned_build_affinity,
     validate_safe_output_path,
 )
 from .splits import SPLITS, SplitCase, split_cases
 from .v2_adapter import (
     TileLangV2Adapter,
-    build_root_ir,
+    _root_ir_from_binding,
+    export_cimeas_diagnostics,
     open_target_compiler,
     resolve_ggml_settings,
     resolve_tilelang_library,
 )
+
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 REPRESENTATIVE_EXACT_CASES: frozenset[str] = frozenset({
     "gemm_f32",
@@ -73,6 +81,63 @@ def is_representative_case(case_name: str) -> bool:
         or case_name.startswith("ime")
         or case_name.startswith("amx")
     )
+
+
+def host_x86_has_amx(
+    *,
+    cpuinfo_path: Path = Path("/proc/cpuinfo"),
+    host_arch: str | None = None,
+) -> bool:
+    """Return True iff running on an x86_64 CPU advertising hardware `amx_int8` in `/proc/cpuinfo`."""
+    arch = host_arch or platform.machine()
+    if arch != "x86_64":
+        return False
+    try:
+        text = Path(cpuinfo_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    for line in text.splitlines():
+        if line.lower().startswith("flags") and ":" in line:
+            flags = set(line.split(":", 1)[1].strip().lower().split())
+            if "amx_int8" in flags:
+                return True
+    return False
+
+
+def maybe_reexec_with_omp_shim(
+    output_dir: Path | str,
+    *,
+    cli_invocation: bool = True,
+    libomp_path: Path | str | None = None,
+    execv_fn: Callable[[str, list[str]], Any] = os.execv,
+    sys_argv: list[str] | None = None,
+) -> Path | None:
+    """Ensure `glibc` `ld.so` sees unified `<output_dir>/.omp_shim/libomp.so.5` at process startup."""
+    os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+    shim_dir, omp_env, _ = prepare_omp_shim(output_dir, libomp_path=libomp_path)
+    if shim_dir is None:
+        return None
+    os.environ.update(omp_env)
+    if os.environ.get("_TL_OMP_SHIM_ACTIVE") != "1":
+        os.environ["_TL_OMP_SHIM_ACTIVE"] = "1"
+        if cli_invocation:
+            raw_argv = list(sys.argv if sys_argv is None else sys_argv)
+            if raw_argv and Path(raw_argv[0]).name == "suite_runner.py":
+                reexec_argv = [
+                    sys.executable,
+                    "-m",
+                    "tilelang_weft_bench.suite_runner",
+                    *raw_argv[1:],
+                ]
+            else:
+                reexec_argv = [sys.executable, *raw_argv]
+            execv_fn(sys.executable, reexec_argv)
+            return shim_dir
+    try:
+        ctypes.CDLL(str(shim_dir / "libomp.so.5"), mode=os.RTLD_GLOBAL)
+    except OSError:
+        pass
+    return shim_dir
 
 
 def _geomean(values: list[float]) -> float | None:
@@ -124,6 +189,7 @@ def run_ggml_reference_case(
     case: Any,
     *,
     profile: TargetProfile,
+    pinned_cpus: list[int] | tuple[int, ...] | None = None,
     ggml_settings: Mapping[str, Any],
     warmup: int,
     samples: int,
@@ -198,6 +264,9 @@ def run_ggml_reference_case(
     worker_dir.mkdir(parents=True, exist_ok=True)
     worker_bin = worker_dir / "ggml_worker"
 
+    _, omp_env, omp_shim_ldflags = prepare_omp_shim(cache_root.parent)
+    target_cpus = list(pinned_cpus if pinned_cpus is not None else profile.cpus)
+
     if not worker_bin.is_file():
         inputs = Inputs(seed=seed)
         declared_ports = ports(case)
@@ -233,6 +302,7 @@ def run_ggml_reference_case(
             f"-I{NATIVE}",
             f"-I{worker_dir}",
             str(cpp_path),
+            *omp_shim_ldflags,
             *lib_flags,
             *extra_ldflags,
             "-lm",
@@ -240,7 +310,8 @@ def run_ggml_reference_case(
             "-o",
             str(tmp_bin),
         ]
-        proc = subprocess.run(build_cmd, capture_output=True, text=True, check=False)
+        with unpinned_build_affinity(profile, target_cpus):
+            proc = subprocess.run(build_cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             return {
                 "status": "compile_failed",
@@ -248,8 +319,10 @@ def run_ggml_reference_case(
             }
         tmp_bin.replace(worker_bin)
 
+    bind_homogeneous_cpus(profile, target_cpus)
     run_env = {
         **os.environ,
+        **omp_env,
         "OMP_NUM_THREADS": str(profile.threads),
         "OMP_DYNAMIC": "FALSE",
         "WB_WARMUP": str(warmup),
@@ -258,10 +331,23 @@ def run_ggml_reference_case(
         "WB_MIN_BATCH_MS": str(MIN_TIMED_BATCH_MS),
         "WB_CACHE": "reuse",
     }
+
+    def _pin_child() -> None:
+        if platform.machine() != profile.architecture:
+            return
+        ai_path = Path("/proc/set_ai_thread")
+        if profile.requires_ai_thread and ai_path.exists():
+            try:
+                ai_path.write_text(str(os.getpid()), encoding="utf-8")
+            except OSError:
+                pass
+        os.sched_setaffinity(0, set(target_cpus))
+
     completed = subprocess.run(
         [str(worker_bin)],
         cwd=str(worker_dir),
         env=run_env,
+        preexec_fn=_pin_child if hasattr(os, "sched_setaffinity") else None,
         capture_output=True,
         text=True,
         check=False,
@@ -294,12 +380,18 @@ def run_ggml_reference_case(
     }
 
 
-def run_suite_command(args: argparse.Namespace) -> int:
+def run_suite_command(
+    args: argparse.Namespace,
+    *,
+    cpuinfo_path: Path = Path("/proc/cpuinfo"),
+    host_arch: str | None = None,
+) -> int:
     """Execute full (or filtered) target operator suite with resume & GGML speedup comparison."""
     canonical_target = normalize_target_name(args.target)
     profile = get_target_profile(canonical_target)
     output_dir = validate_safe_output_path(profile, args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    prepare_omp_shim(output_dir)
 
     pinned_cpus = bind_homogeneous_cpus(profile)
     os.environ["OMP_NUM_THREADS"] = str(profile.threads)
@@ -340,6 +432,11 @@ def run_suite_command(args: argparse.Namespace) -> int:
 
     t_suite_start = time.monotonic()
     total = len(case_names)
+    x86_amx_supported = (
+        host_x86_has_amx(cpuinfo_path=cpuinfo_path, host_arch=host_arch)
+        if profile.architecture == "x86_64"
+        else False
+    )
 
     for idx, case_name in enumerate(case_names, start=1):
         ckpt_file = cases_ckpt_dir / f"{case_name}.json"
@@ -354,22 +451,167 @@ def run_suite_command(args: argparse.Namespace) -> int:
                 cached_doc = None
             if (
                 isinstance(cached_doc, dict)
-                and cached_doc.get("status") == "passed"
-                and (not explicit_ggml_requested or cached_doc.get("ggml_status") is not None)
+                and cached_doc.get("status") in ("passed", "skipped")
+                and (
+                    cached_doc.get("status") == "skipped"
+                    or not explicit_ggml_requested
+                    or cached_doc.get("ggml_status") is not None
+                )
                 and (not save_rep or (rep_art_dir is not None and (rep_art_dir / "explain.json").is_file()))
             ):
                 case_summaries.append(cached_doc["summary"])
                 raw_results.append(cached_doc["result"])
-                tl_ms = cached_doc["summary"].get("tilelang_ms")
-                sp = cached_doc["summary"].get("speedup_vs_ggml")
-                sp_str = f", speedup_vs_ggml={sp:.3f}x" if isinstance(sp, (int, float)) else ""
-                print(
-                    f"[RESUME {idx}/{total}] {case_name}: status=passed tilelang_ms={tl_ms:.4f}{sp_str}",
-                    flush=True,
-                )
+                if cached_doc.get("status") == "skipped":
+                    print(
+                        f"[RESUME {idx}/{total}] {case_name}: status=skipped ({cached_doc['summary'].get('skip_reason')})",
+                        flush=True,
+                    )
+                else:
+                    tl_ms = cached_doc["summary"].get("tilelang_ms")
+                    sp = cached_doc["summary"].get("speedup_vs_ggml")
+                    sp_str = f", speedup_vs_ggml={sp:.3f}x" if isinstance(sp, (int, float)) else ""
+                    print(
+                        f"[RESUME {idx}/{total}] {case_name}: status=passed tilelang_ms={tl_ms:.4f}{sp_str}",
+                        flush=True,
+                    )
                 continue
 
         case_obj = get_operator(case_name, rec_meta["shape"])
+
+        if (
+            case_name.startswith("amx_")
+            and profile.architecture == "x86_64"
+            and not x86_amx_supported
+        ):
+            skip_reason = "host x86_64 CPU lacks hardware AMX (amx_int8/amx_tile)"
+            compiler = None
+            try:
+                compiler, _, target_opts = open_target_compiler(lib_path, threads=profile.threads)
+                eff_cfg = compiler.describe()["configuration"]
+                root_bytes = _root_ir_from_binding(compiler, rec_meta["candidate"], profile)
+                cimeas_bytes, explain_report = compiler.compile_measured(root_bytes, exit="weft")
+                header, payload = unpack_cimeas(cimeas_bytes)
+                diag_info = export_cimeas_diagnostics(
+                    header,
+                    payload,
+                    explain_report,
+                    profile=profile,
+                    threads=profile.threads,
+                    library=None,
+                    configuration=eff_cfg,
+                    artifact_dir=rep_art_dir,
+                )
+                skip_res = Result(
+                    case_name,
+                    "tilelang",
+                    canonical_target,
+                    dict(case_obj.shape),
+                    case_obj.scope,
+                    "skipped",
+                    details={
+                        "skip_reason": skip_reason,
+                        "compile_verified": True,
+                        "compilation_id": header.get("compilation_id"),
+                        "compiler_candidate": header.get("compiler_candidate"),
+                        "decisions": header.get("decisions", []),
+                        "target_options": target_opts,
+                        "artifacts": diag_info["files"],
+                        "artifact_evidence": diag_info["artifact_evidence"],
+                    },
+                )
+                summary_row = {
+                    "case": case_name,
+                    "shape": dict(case_obj.shape),
+                    "dtype": case_obj.dtype,
+                    "status": "skipped",
+                    "result_status": "skipped",
+                    "skip_reason": skip_reason,
+                    "compile_verified": True,
+                    "correctness": None,
+                    "tilelang_ms": None,
+                    "tilelang_samples_ms": [],
+                    "ggml_status": "skipped_no_amx",
+                    "ggml_ms": None,
+                    "speedup_vs_ggml": None,
+                    "control_ms": control_medians.get(case_name),
+                    "speedup_vs_control": None,
+                    "decisions": header.get("decisions", []),
+                    "artifact_evidence": diag_info["artifact_evidence"],
+                    "artifacts_dir": str(rep_art_dir.resolve()) if rep_art_dir is not None else None,
+                    "error": None,
+                }
+                case_summaries.append(summary_row)
+                raw_results.append(skip_res.to_dict())
+                ckpt_file.write_text(
+                    json.dumps(
+                        {
+                            "status": "skipped",
+                            "ggml_status": "skipped_no_amx",
+                            "summary": summary_row,
+                            "result": skip_res.to_dict(),
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                print(
+                    f"[SKIP {idx}/{total}] {case_name}: compile=ok ({skip_reason})",
+                    flush=True,
+                )
+                continue
+            except Exception as exc:
+                fail_res = Result(
+                    case_name,
+                    "tilelang",
+                    canonical_target,
+                    dict(case_obj.shape),
+                    case_obj.scope,
+                    "compile_failed",
+                    error=str(exc),
+                    details={"failure_stage": "compile"},
+                )
+                summary_row = {
+                    "case": case_name,
+                    "shape": dict(case_obj.shape),
+                    "dtype": case_obj.dtype,
+                    "status": "failed",
+                    "result_status": "compile_failed",
+                    "skip_reason": None,
+                    "correctness": None,
+                    "tilelang_ms": None,
+                    "tilelang_samples_ms": [],
+                    "ggml_status": None,
+                    "ggml_ms": None,
+                    "speedup_vs_ggml": None,
+                    "control_ms": control_medians.get(case_name),
+                    "speedup_vs_control": None,
+                    "decisions": [],
+                    "artifact_evidence": {},
+                    "artifacts_dir": None,
+                    "error": str(exc),
+                }
+                case_summaries.append(summary_row)
+                raw_results.append(fail_res.to_dict())
+                failures.append(
+                    {
+                        "case": case_name,
+                        "result_status": "compile_failed",
+                        "stage": "compile",
+                        "error": str(exc),
+                    }
+                )
+                sys.stderr.write(
+                    f"[FAIL {idx}/{total}] {case_name}: status=compile_failed error={exc}\n"
+                )
+                sys.stderr.flush()
+                if args.fail_fast:
+                    break
+                continue
+            finally:
+                if compiler is not None:
+                    compiler.close()
+
         meas_cfg = rec_meta.get("measurement") or {}
         batch_ms = float(meas_cfg.get("batch_ms", 10.0))
         meas = Measurement(
@@ -416,6 +658,7 @@ def run_suite_command(args: argparse.Namespace) -> int:
             ggml_info = run_ggml_reference_case(
                 case_obj,
                 profile=profile,
+                pinned_cpus=pinned_cpus,
                 ggml_settings=ggml_settings,
                 warmup=int(args.warmup),
                 samples=int(args.samples),
@@ -505,7 +748,9 @@ def run_suite_command(args: argparse.Namespace) -> int:
         if isinstance(r.get("speedup_vs_control"), (int, float))
     ]
     passed_count = sum(1 for r in case_summaries if r["status"] == "passed")
-    failed_count = len(case_summaries) - passed_count
+    skipped_count = sum(1 for r in case_summaries if r["status"] == "skipped")
+    failed_count = sum(1 for r in case_summaries if r["status"] == "failed")
+    executable_count = len(case_summaries) - skipped_count
 
     results_path = output_dir / "results.json"
     results_path.write_text(json.dumps(raw_results, indent=2) + "\n", encoding="utf-8")
@@ -518,9 +763,13 @@ def run_suite_command(args: argparse.Namespace) -> int:
         "library": str(lib_path),
         "total_cases": len(case_summaries),
         "passed_cases": passed_count,
+        "skipped_cases": skipped_count,
         "failed_cases": failed_count,
-        "all_passed": failed_count == 0 and len(case_summaries) == len(case_names),
-        "pass_rate": (passed_count / len(case_summaries)) if case_summaries else 0.0,
+        "all_passed": (
+            failed_count == 0
+            and (passed_count + skipped_count) == len(case_names)
+        ),
+        "pass_rate": (passed_count / executable_count) if executable_count else 1.0,
         "ggml_compared_cases": len(ggml_speedups),
         "geomean_speedup_vs_ggml": _geomean(ggml_speedups),
         "control_compared_cases": len(ctrl_speedups),
@@ -533,7 +782,8 @@ def run_suite_command(args: argparse.Namespace) -> int:
     summary_path.write_text(json.dumps(suite_summary, indent=2) + "\n", encoding="utf-8")
 
     print(
-        f"Suite complete ({canonical_target}): {passed_count}/{len(case_summaries)} passed in {elapsed_s:.1f}s "
+        f"Suite complete ({canonical_target}): {passed_count}/{len(case_summaries)} passed, "
+        f"{skipped_count} skipped, {failed_count} failed in {elapsed_s:.1f}s "
         f"(geomean_vs_ggml={suite_summary['geomean_speedup_vs_ggml']})",
         flush=True,
     )
@@ -720,12 +970,7 @@ def run_model_accuracy_command(args: argparse.Namespace) -> int:
                     pass
 
             binding = unified_binding(sc.op, dict(sc.shape), profile)
-            root_bytes = build_root_ir(
-                default_comp,
-                source=str(binding["source"]),
-                symbol=str(binding["symbol"]),
-                constexprs=binding.get("constexprs"),
-            )
+            root_bytes = _root_ir_from_binding(default_comp, binding, profile)
             default_cimeas, default_explain = default_comp.compile_measured(
                 root_bytes, exit="weft"
             )
@@ -964,6 +1209,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    canonical_target = normalize_target_name(args.target)
+    profile = get_target_profile(canonical_target)
+    output_dir = validate_safe_output_path(profile, args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    maybe_reexec_with_omp_shim(output_dir, cli_invocation=(argv is None))
     if args.subcommand == "suite":
         return run_suite_command(args)
     if args.subcommand == "model-accuracy":

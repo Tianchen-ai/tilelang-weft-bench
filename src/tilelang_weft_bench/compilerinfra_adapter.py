@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import asdict, replace
 import ctypes
 import hashlib
@@ -14,9 +15,10 @@ import re
 import shutil
 import statistics
 import subprocess
+import tempfile
 import time
 from types import SimpleNamespace
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 from uuid import uuid4
 
 from compilerinfra.measured import unpack as unpack_cimeas
@@ -25,9 +27,29 @@ from compilerinfra.performance import check_protocol, measurement_rows, timed_re
 from .catalogs.profiles import TargetProfile, get_target_profile, normalize_target_name
 from .splits import get_split_case, resolve_split
 
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+
 MIN_TIMED_BATCH_MS = 0.05  # 50 us minimum batch to prevent coarse RISC-V rdtime 0.0 ms quantization
 MAX_ADAPTIVE_REPEAT = 1_000_000
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_GENERIC_BATCH_HELPER_CACHE: dict[str, ctypes.CDLL] = {}
+_TYPED_BATCH_HELPER_CACHE: dict[str, ctypes.CDLL] = {}
+
+_C_SCALAR_TYPE_BY_DTYPE: dict[str, str] = {
+    "f32": "float",
+    "f64": "double",
+    "i1": "bool",
+    "u1": "bool",
+    "i8": "int8_t",
+    "u8": "uint8_t",
+    "i16": "int16_t",
+    "u16": "uint16_t",
+    "i32": "int32_t",
+    "u32": "uint32_t",
+    "i64": "int64_t",
+    "u64": "uint64_t",
+    "index": "size_t",
+}
 
 _CTYPE_BY_DTYPE: dict[str, Any] = {
     "f32": ctypes.c_float,
@@ -219,6 +241,150 @@ def bind_homogeneous_cpus(
     return ordered
 
 
+def parse_online_cpus(online_path: Path = Path("/sys/devices/system/cpu/online")) -> list[int]:
+    """Parse `/sys/devices/system/cpu/online` range syntax (e.g. '0-7', '0-3,8-15') into sorted core IDs."""
+    try:
+        raw = Path(online_path).read_text(encoding="utf-8").strip()
+    except OSError:
+        raw = ""
+    cpus: set[int] = set()
+    if raw:
+        for part in raw.split(","):
+            token = part.strip()
+            if not token:
+                continue
+            if "-" in token:
+                lo_s, hi_s = token.split("-", 1)
+                lo, hi = int(lo_s), int(hi_s)
+                if hi >= lo >= 0:
+                    cpus.update(range(lo, hi + 1))
+            else:
+                val = int(token)
+                if val >= 0:
+                    cpus.add(val)
+    if cpus:
+        return sorted(cpus)
+    try:
+        return sorted(os.sched_getaffinity(0))
+    except OSError:
+        return [0]
+
+
+@contextmanager
+def unpinned_build_affinity(
+    restore_profile: TargetProfile | str | None = None,
+    restore_cpus: list[int] | tuple[int, ...] | None = None,
+    *,
+    online_path: Path = Path("/sys/devices/system/cpu/online"),
+    setaffinity_fn: Callable[[int, set[int]], None] | None = None,
+    getaffinity_fn: Callable[[int], set[int]] | None = None,
+) -> Iterator[list[int]]:
+    """Temporarily expand CPU affinity to all online host cores during C/C++ builds, always restoring homogeneous pinning."""
+    get_aff = getaffinity_fn or os.sched_getaffinity
+    set_aff = setaffinity_fn or os.sched_setaffinity
+    previous_cpus = sorted(get_aff(0))
+    online_cpus = parse_online_cpus(online_path) or previous_cpus
+    try:
+        try:
+            set_aff(0, set(online_cpus))
+        except OSError:
+            online_cpus = previous_cpus
+        yield online_cpus
+    finally:
+        if restore_profile is not None and setaffinity_fn is None:
+            bind_homogeneous_cpus(restore_profile, restore_cpus)
+        else:
+            target_set = set(restore_cpus if restore_cpus is not None else previous_cpus)
+            set_aff(0, target_set)
+
+
+@contextmanager
+def unpinned_compiler_subprocesses(
+    restore_profile: TargetProfile | str,
+    restore_cpus: list[int] | tuple[int, ...] | None = None,
+) -> Iterator[None]:
+    """Keep active affinity pinned during scope discovery while unpinning C/C++ compiler subprocesses."""
+    orig_run = subprocess.run
+    compiler_prefixes = ("clang", "gcc", "g++", "cc", "c++")
+
+    def _wrapped_run(*popenargs: Any, **kwargs: Any) -> Any:
+        cmd = popenargs[0] if popenargs else kwargs.get("args")
+        is_compiler = False
+        if isinstance(cmd, (list, tuple)) and cmd:
+            exe_name = Path(str(cmd[0])).name.lower()
+            is_compiler = exe_name.startswith(compiler_prefixes)
+        if is_compiler:
+            with unpinned_build_affinity(restore_profile, restore_cpus):
+                return orig_run(*popenargs, **kwargs)
+        return orig_run(*popenargs, **kwargs)
+
+    subprocess.run = _wrapped_run  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        subprocess.run = orig_run  # type: ignore[assignment]
+
+
+def find_weft_libomp() -> Path | None:
+    """Locate bundled `weft_core/lib/libomp.so` if installed."""
+    try:
+        import weft_core
+
+        candidate = Path(weft_core.__file__).resolve().parent / "lib" / "libomp.so"
+        if candidate.is_file():
+            return candidate
+    except ImportError:
+        pass
+    return None
+
+
+def prepare_omp_shim(
+    work_root: Path | str,
+    *,
+    libomp_path: Path | str | None = None,
+    base_env: Mapping[str, str] | None = None,
+) -> tuple[Path | None, dict[str, str], list[str]]:
+    """Create `<work_root>/.omp_shim/{libomp.so.5,libomp.so} -> weft_core/lib/libomp.so` to prevent duplicate OpenMP init."""
+    os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+    src_env = os.environ if base_env is None else base_env
+    resolved_omp = (
+        Path(libomp_path).expanduser().resolve()
+        if libomp_path is not None
+        else find_weft_libomp()
+    )
+    env_out: dict[str, str] = {"KMP_DUPLICATE_LIB_OK": "TRUE"}
+    if resolved_omp is None or not resolved_omp.is_file():
+        if src_env.get("LD_LIBRARY_PATH"):
+            env_out["LD_LIBRARY_PATH"] = str(src_env["LD_LIBRARY_PATH"])
+        return None, env_out, []
+
+    shim_dir = Path(work_root).expanduser().resolve() / ".omp_shim"
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    for link_name in ("libomp.so.5", "libomp.so"):
+        link_path = shim_dir / link_name
+        try:
+            if link_path.is_symlink() and link_path.resolve() == resolved_omp:
+                continue
+            tmp_link = shim_dir / f".{link_name}.{os.getpid()}.tmp"
+            if tmp_link.exists() or tmp_link.is_symlink():
+                tmp_link.unlink()
+            tmp_link.symlink_to(resolved_omp)
+            tmp_link.replace(link_path)
+        except OSError:
+            pass
+
+    existing_parts = [
+        p for p in str(src_env.get("LD_LIBRARY_PATH", "")).split(os.pathsep) if p
+    ]
+    merged_parts: list[str] = []
+    for entry in (str(shim_dir), str(resolved_omp.parent), *existing_parts):
+        if entry and entry not in merged_parts:
+            merged_parts.append(entry)
+    env_out["LD_LIBRARY_PATH"] = os.pathsep.join(merged_parts)
+    ldflags = [f"-L{shim_dir}", f"-Wl,-rpath,{shim_dir}"]
+    return shim_dir, env_out, ldflags
+
+
 def unpack_and_verify_cimeas(
     artifact_file: Path | str,
     *,
@@ -296,6 +462,7 @@ def unpack_and_verify_cimeas(
 def sample_adaptive_batches(
     invoke_fn: Callable[[], None],
     *,
+    invoke_batch_fn: Callable[[int], None] | None = None,
     warmup: int = 3,
     samples: int = 5,
     min_batch_ms: float = MIN_TIMED_BATCH_MS,
@@ -325,10 +492,19 @@ def sample_adaptive_batches(
             return total_ns / 1e6
         if reset_fn is not None:
             reset_fn()
-        t0 = clock_ns()
-        for _ in range(count):
+        if invoke_batch_fn is not None and count > 1:
+            t0 = clock_ns()
+            invoke_batch_fn(count)
+            t1 = clock_ns()
+        elif count == 1:
+            t0 = clock_ns()
             invoke_fn()
-        t1 = clock_ns()
+            t1 = clock_ns()
+        else:
+            t0 = clock_ns()
+            for _ in range(count):
+                invoke_fn()
+            t1 = clock_ns()
         return max(0, t1 - t0) / 1e6
 
     for _ in range(warmup):
@@ -570,6 +746,7 @@ class CompiledCimeasCallable:
         aliases: dict[str, str],
         row_ids: list[str],
         invoke_row: Callable[[list[int], str, int], None],
+        invoke_batch_row: Callable[[list[int], str, int, int], None] | None = None,
         default_winner_row_id: str | None = None,
         close_fn: Callable[[], None] | None = None,
     ) -> None:
@@ -577,15 +754,173 @@ class CompiledCimeasCallable:
         self.aliases = aliases
         self.row_ids = row_ids
         self._invoke_row = invoke_row
+        self._invoke_batch_row = invoke_batch_row
         self.default_winner_row_id = default_winner_row_id
         self._close_fn = close_fn
 
     def invoke(self, addresses: list[int], row_id: str, threads: int) -> None:
         self._invoke_row(addresses, row_id, threads)
 
+    def invoke_batch(
+        self,
+        addresses: list[int],
+        row_id: str,
+        threads: int,
+        repeat_count: int,
+    ) -> None:
+        count = int(repeat_count)
+        if count <= 0:
+            return
+        if self._invoke_batch_row is not None:
+            self._invoke_batch_row(addresses, row_id, threads, count)
+        else:
+            for _ in range(count):
+                self._invoke_row(addresses, row_id, threads)
+
     def close(self) -> None:
         if self._close_fn is not None:
             self._close_fn()
+
+
+def _get_generic_c_batch_helper(
+    build_dir: Path | None = None,
+    profile: TargetProfile | None = None,
+) -> ctypes.CDLL | None:
+    """Compile and cache a tiny C11 batch-loop helper for row_dispatch and packed_args ABIs."""
+    cache_key = "default"
+    cached = _GENERIC_BATCH_HELPER_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    try:
+        cc_cmd, _ = resolve_clean_compiler(cxx=False)
+    except FileNotFoundError:
+        return None
+
+    stage_dir = (
+        Path(build_dir)
+        if build_dir is not None
+        else Path(tempfile.mkdtemp(prefix="ci_batch_helper_"))
+    )
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    so_path = stage_dir / f"libci_generic_batch_{os.getpid()}.so"
+    c_path = stage_dir / f"ci_generic_batch_{os.getpid()}.c"
+    c_path.write_text(
+        "#include <stdint.h>\n"
+        "typedef int (*ci_row_dispatch_fn)(void **, int64_t, int);\n"
+        "typedef int (*ci_packed_fn)(void **);\n"
+        "int ci_batch_row_dispatch(void *fn_ptr, void **args, int64_t row_idx, int threads, int64_t repeat) {\n"
+        "  ci_row_dispatch_fn fn = (ci_row_dispatch_fn)fn_ptr;\n"
+        "  for (int64_t i = 0; i < repeat; ++i) {\n"
+        "    int rc = fn(args, row_idx, threads);\n"
+        "    if (rc != 0) return rc;\n"
+        "    __asm__ volatile(\"\" ::: \"memory\");\n"
+        "  }\n"
+        "  return 0;\n"
+        "}\n"
+        "int ci_batch_packed(void *fn_ptr, void **args, int64_t repeat) {\n"
+        "  ci_packed_fn fn = (ci_packed_fn)fn_ptr;\n"
+        "  for (int64_t i = 0; i < repeat; ++i) {\n"
+        "    int rc = fn(args);\n"
+        "    if (rc != 0) return rc;\n"
+        "    __asm__ volatile(\"\" ::: \"memory\");\n"
+        "  }\n"
+        "  return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    cmd = [*cc_cmd, "-O3", "-std=gnu11", "-fPIC", "-shared", str(c_path), "-o", str(so_path)]
+    with unpinned_build_affinity(profile):
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        return None
+    lib = ctypes.CDLL(str(so_path), mode=os.RTLD_LOCAL)
+    lib.ci_batch_row_dispatch.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_int64,
+        ctypes.c_int,
+        ctypes.c_int64,
+    ]
+    lib.ci_batch_row_dispatch.restype = ctypes.c_int
+    lib.ci_batch_packed.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_int64,
+    ]
+    lib.ci_batch_packed.restype = ctypes.c_int
+    _GENERIC_BATCH_HELPER_CACHE[cache_key] = lib
+    return lib
+
+
+def _compile_typed_c_batch_helper(
+    c_param_types: list[tuple[str, str]],
+    *,
+    build_dir: Path | None = None,
+    profile: TargetProfile | None = None,
+) -> Any:
+    """Compile and cache a C11 zero-overhead batch loop for a typed C kernel entry signature."""
+    sig_key = ",".join(f"{kind}:{ctype}" for kind, ctype in c_param_types)
+    cached = _TYPED_BATCH_HELPER_CACHE.get(sig_key)
+    if cached is not None:
+        return cached.ci_batch_typed
+
+    try:
+        cc_cmd, _ = resolve_clean_compiler(cxx=False)
+    except FileNotFoundError:
+        return None
+
+    digest = hashlib.sha256(sig_key.encode("utf-8")).hexdigest()[:16]
+    stage_dir = (
+        Path(build_dir)
+        if build_dir is not None
+        else Path(tempfile.mkdtemp(prefix="ci_typed_batch_"))
+    )
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    so_path = stage_dir / f"libci_typed_batch_{digest}_{os.getpid()}.so"
+    c_path = stage_dir / f"ci_typed_batch_{digest}_{os.getpid()}.c"
+
+    param_decl = ", ".join(ctype for _, ctype in c_param_types) if c_param_types else "void"
+    unpack_lines: list[str] = []
+    call_args: list[str] = []
+    for idx, (kind, ctype) in enumerate(c_param_types):
+        vname = f"a_{idx}"
+        if kind == "ptr":
+            unpack_lines.append(f"  void *{vname} = addrs[{idx}];")
+        else:
+            unpack_lines.append(f"  {ctype} {vname} = *(const {ctype} *)addrs[{idx}];")
+        call_args.append(vname)
+
+    c_src = (
+        "#include <stdbool.h>\n"
+        "#include <stddef.h>\n"
+        "#include <stdint.h>\n"
+        f"typedef void (*ci_typed_fn)({param_decl});\n"
+        "void ci_batch_typed(void *fn_ptr, void **addrs, int64_t repeat) {\n"
+        "  (void)addrs;\n"
+        "  ci_typed_fn fn = (ci_typed_fn)fn_ptr;\n"
+        + ("\n".join(unpack_lines) + "\n" if unpack_lines else "")
+        + "  for (int64_t i = 0; i < repeat; ++i) {\n"
+        + f"    fn({', '.join(call_args)});\n"
+        + "    __asm__ volatile(\"\" ::: \"memory\");\n"
+        + "  }\n"
+        + "}\n"
+    )
+    c_path.write_text(c_src, encoding="utf-8")
+    cmd = [*cc_cmd, "-O3", "-std=gnu11", "-fPIC", "-shared", str(c_path), "-o", str(so_path)]
+    with unpinned_build_affinity(profile):
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        return None
+    lib = ctypes.CDLL(str(so_path), mode=os.RTLD_LOCAL)
+    lib.ci_batch_typed.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_int64,
+    ]
+    lib.ci_batch_typed.restype = None
+    _TYPED_BATCH_HELPER_CACHE[sig_key] = lib
+    return lib.ci_batch_typed
 
 
 def _compile_cimeas_callable(
@@ -616,14 +951,15 @@ def _compile_cimeas_callable(
                 family, structures, row_ids, default_winner = _extract_decisions_and_rows(
                     header, None, requested_family
                 )
-                loaded = loader(
-                    header=header,
-                    payload=payload,
-                    case=case,
-                    profile=profile.name,
-                    threads=threads,
-                    work_dir=build_dir,
-                )
+                with unpinned_compiler_subprocesses(profile, profile.cpus):
+                    loaded = loader(
+                        header=header,
+                        payload=payload,
+                        case=case,
+                        profile=profile.name,
+                        threads=threads,
+                        work_dir=build_dir,
+                    )
                 return loaded, family, structures
         except Exception:
             pass
@@ -706,7 +1042,8 @@ def _compile_cimeas_callable(
                 "num_cpu_threads": threads,
             }
             tc = Toolchain.resolve(payload_doc.get("toolchain") or {}, cpu_target)
-            so_bytes = tc.compile(emitted_src, metadata_dict, cpu_target, str(build_dir))
+            with unpinned_build_affinity(profile):
+                so_bytes = tc.compile(emitted_src, metadata_dict, cpu_target, str(build_dir))
             native_art = NativeArtifact.create(
                 so_bytes,
                 SimpleNamespace(**metadata_dict),
@@ -722,10 +1059,17 @@ def _compile_cimeas_callable(
             native_art.write_metadata(art_dir)
             lib = ctypes.CDLL(str(art_dir / "kernel.so"), mode=os.RTLD_LOCAL)
             single_abi = metadata_dict["single_instance_abi"]
-            entry_fn = _bind_typed_ctypes_entry(lib, single_abi)
+            entry_fn, entry_batch_fn = _bind_typed_ctypes_entry_with_batch(
+                lib, single_abi, build_dir=build_dir, profile=profile
+            )
 
             def invoke_weft_native(addrs: list[int], _rid: str, _nthreads: int) -> None:
                 entry_fn(addrs)
+
+            def invoke_weft_native_batch(
+                addrs: list[int], _rid: str, _nthreads: int, count: int
+            ) -> None:
+                entry_batch_fn(addrs, count)
 
             return (
                 CompiledCimeasCallable(
@@ -733,6 +1077,7 @@ def _compile_cimeas_callable(
                     aliases=aliases,
                     row_ids=row_ids,
                     invoke_row=invoke_weft_native,
+                    invoke_batch_row=invoke_weft_native_batch,
                     default_winner_row_id=default_winner,
                 ),
                 family,
@@ -746,6 +1091,7 @@ def _compile_cimeas_callable(
         task_file.write_text(emitted_src, encoding="utf-8")
         host_file.write_text(host_c_text, encoding="utf-8")
         cc_cmd, extra_ldflags = resolve_clean_compiler(cxx=False)
+        _, _, shim_ldflags = prepare_omp_shim(work_dir)
         omp_flags = ["-fopenmp"] if "omp" in host_c_text else []
         cmd = [
             *cc_cmd,
@@ -757,24 +1103,29 @@ def _compile_cimeas_callable(
             str(task_file),
             str(host_file),
             "-lm",
+            *shim_ldflags,
             *extra_ldflags,
             "-o",
             str(so_file),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        with unpinned_build_affinity(profile):
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise RuntimeError(
                 f"Failed to compile task.weftir + host.c ({proc.returncode}): {proc.stderr}"
             )
         abi = dict(payload_doc.get("abi") or _default_abi_for_case(case))
         lib = ctypes.CDLL(str(so_file), mode=os.RTLD_LOCAL)
-        invoker = _build_library_invoker(lib, abi, payload_doc, row_ids)
+        invoker, batch_invoker = _build_library_invoker_with_batch(
+            lib, abi, payload_doc, row_ids, build_dir=build_dir, profile=profile
+        )
         return (
             CompiledCimeasCallable(
                 abi=abi,
                 aliases=aliases,
                 row_ids=row_ids,
                 invoke_row=invoker,
+                invoke_batch_row=batch_invoker,
                 default_winner_row_id=default_winner,
             ),
             family,
@@ -787,6 +1138,7 @@ def _compile_cimeas_callable(
         so_file = build_dir / "libhost.so"
         host_file.write_text(host_c_text, encoding="utf-8")
         cc_cmd, extra_ldflags = resolve_clean_compiler(cxx=False)
+        _, _, shim_ldflags = prepare_omp_shim(work_dir)
         omp_flags = ["-fopenmp"] if ("#include <omp.h>" in host_c_text or "#pragma omp" in host_c_text) else []
         cmd = [
             *cc_cmd,
@@ -798,22 +1150,27 @@ def _compile_cimeas_callable(
             *omp_flags,
             str(host_file),
             "-lm",
+            *shim_ldflags,
             *extra_ldflags,
             "-o",
             str(so_file),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        with unpinned_build_affinity(profile):
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise RuntimeError(f"Failed to compile host.c ({proc.returncode}): {proc.stderr}")
         abi = dict(payload_doc.get("abi") or _default_abi_for_case(case))
         lib = ctypes.CDLL(str(so_file), mode=os.RTLD_LOCAL)
-        invoker = _build_library_invoker(lib, abi, payload_doc, row_ids)
+        invoker, batch_invoker = _build_library_invoker_with_batch(
+            lib, abi, payload_doc, row_ids, build_dir=build_dir, profile=profile
+        )
         return (
             CompiledCimeasCallable(
                 abi=abi,
                 aliases=aliases,
                 row_ids=row_ids,
                 invoke_row=invoker,
+                invoke_batch_row=batch_invoker,
                 default_winner_row_id=default_winner,
             ),
             family,
@@ -825,26 +1182,33 @@ def _compile_cimeas_callable(
     )
 
 
-def _bind_typed_ctypes_entry(
+def _bind_typed_ctypes_entry_with_batch(
     lib: ctypes.CDLL,
     abi: Mapping[str, Any],
     symbol_override: str | None = None,
-) -> Callable[[list[int]], None]:
-    """Bind a typed C entry declaration (`void entry(...)`) to captured wb_fixture addresses."""
+    *,
+    build_dir: Path | None = None,
+    profile: TargetProfile | None = None,
+) -> tuple[Callable[[list[int]], None], Callable[[list[int], int], None]]:
+    """Bind a typed C entry declaration (`void entry(...)`) with a pre-allocated C batch loop."""
     sym = symbol_override or str(abi["symbol"])
     fn = getattr(lib, sym)
     args_meta = list(abi["arguments"])
     argtypes: list[Any] = []
     kinds: list[tuple[str, Any]] = []
+    c_param_types: list[tuple[str, str]] = []
     for arg in args_meta:
         kind = arg["kind"]
         if kind in ("pointer", "view"):
             argtypes.append(ctypes.c_void_p)
             kinds.append(("ptr", ctypes.c_void_p))
+            c_param_types.append(("ptr", "void *"))
         elif kind == "scalar":
-            sc_type = _CTYPE_BY_DTYPE.get(arg.get("dtype", "f32"), ctypes.c_float)
+            dt = str(arg.get("dtype", "f32"))
+            sc_type = _CTYPE_BY_DTYPE.get(dt, ctypes.c_float)
             argtypes.append(sc_type)
             kinds.append(("scalar", sc_type))
+            c_param_types.append(("scalar", _C_SCALAR_TYPE_BY_DTYPE.get(dt, "float")))
         else:
             raise ValueError(f"Unsupported ABI argument kind {kind!r}")
     extra_count = len(abi.get("shape_parameters", ())) + sum(
@@ -853,8 +1217,24 @@ def _bind_typed_ctypes_entry(
     for _ in range(extra_count):
         argtypes.append(ctypes.c_size_t)
         kinds.append(("scalar", ctypes.c_size_t))
+        c_param_types.append(("scalar", "size_t"))
     fn.argtypes = argtypes
     fn.restype = None
+
+    fn_ptr_val = ctypes.cast(fn, ctypes.c_void_p).value
+    c_batch_fn = _compile_typed_c_batch_helper(
+        c_param_types, build_dir=build_dir, profile=profile
+    )
+    addr_arr_cache: dict[tuple[int, ...], Any] = {}
+
+    def _get_addr_arr(addresses: list[int]) -> Any:
+        key = tuple(addresses)
+        arr = addr_arr_cache.get(key)
+        if arr is None:
+            n = max(1, len(addresses))
+            arr = (ctypes.c_void_p * n)(*addresses) if addresses else (ctypes.c_void_p * 1)(0)
+            addr_arr_cache[key] = arr
+        return arr
 
     def call_typed(addresses: list[int]) -> None:
         c_args: list[Any] = []
@@ -866,7 +1246,161 @@ def _bind_typed_ctypes_entry(
                 c_args.append(ctype.from_address(addr).value)
         fn(*c_args)
 
-    return call_typed
+    def call_typed_batch(addresses: list[int], repeat_count: int) -> None:
+        if c_batch_fn is not None and fn_ptr_val:
+            arr = _get_addr_arr(addresses)
+            c_batch_fn(ctypes.c_void_p(fn_ptr_val), arr, ctypes.c_int64(repeat_count))
+            return
+        for _ in range(repeat_count):
+            call_typed(addresses)
+
+    return call_typed, call_typed_batch
+
+
+def _bind_typed_ctypes_entry(
+    lib: ctypes.CDLL,
+    abi: Mapping[str, Any],
+    symbol_override: str | None = None,
+) -> Callable[[list[int]], None]:
+    """Bind a typed C entry declaration (`void entry(...)`) to captured wb_fixture addresses."""
+    single_fn, _ = _bind_typed_ctypes_entry_with_batch(lib, abi, symbol_override)
+    return single_fn
+
+
+def _build_library_invoker_with_batch(
+    lib: ctypes.CDLL,
+    abi: Mapping[str, Any],
+    payload_doc: Mapping[str, Any],
+    row_ids: list[str],
+    *,
+    build_dir: Path | None = None,
+    profile: TargetProfile | None = None,
+) -> tuple[Callable[[list[int], str, int], None], Callable[[list[int], str, int, int], None]]:
+    """Support row_dispatch, packed_args, or typed C ABIs with pre-allocated C batch loops."""
+    convention = payload_doc.get("calling_convention") or abi.get("calling_convention")
+    row_symbols = payload_doc.get("row_symbols") or abi.get("row_symbols")
+    row_index_map = {rid: idx for idx, rid in enumerate(row_ids)}
+
+    if isinstance(row_symbols, Mapping) and row_symbols:
+        per_row_pairs = {
+            str(rid): _bind_typed_ctypes_entry_with_batch(
+                lib, abi, str(sym), build_dir=build_dir, profile=profile
+            )
+            for rid, sym in row_symbols.items()
+        }
+
+        def call_by_symbol(addresses: list[int], rid: str, _threads: int) -> None:
+            per_row_pairs[rid][0](addresses)
+
+        def call_by_symbol_batch(
+            addresses: list[int], rid: str, _threads: int, count: int
+        ) -> None:
+            per_row_pairs[rid][1](addresses, count)
+
+        return call_by_symbol, call_by_symbol_batch
+
+    addr_arr_cache: dict[tuple[int, ...], Any] = {}
+
+    def _get_addr_arr(addresses: list[int]) -> Any:
+        key = tuple(addresses)
+        arr = addr_arr_cache.get(key)
+        if arr is None:
+            n = max(1, len(addresses))
+            arr = (ctypes.c_void_p * n)(*addresses) if addresses else (ctypes.c_void_p * 1)(0)
+            addr_arr_cache[key] = arr
+        return arr
+
+    c_helper = _get_generic_c_batch_helper(build_dir=build_dir, profile=profile)
+    dispatch_sym = payload_doc.get("dispatch_symbol") or abi.get("dispatch_symbol")
+    if convention == "row_dispatch" or dispatch_sym:
+        sym = str(dispatch_sym or abi["symbol"])
+        fn = getattr(lib, sym)
+        fn.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int64, ctypes.c_int]
+        fn.restype = ctypes.c_int
+        fn_ptr_val = ctypes.cast(fn, ctypes.c_void_p).value
+
+        def call_row_dispatch(addresses: list[int], rid: str, threads: int) -> None:
+            arr = _get_addr_arr(addresses)
+            r_idx = row_index_map.get(rid, 0)
+            rc = fn(arr, ctypes.c_int64(r_idx), ctypes.c_int(threads))
+            if rc != 0:
+                raise RuntimeError(f"row_dispatch {sym!r} failed for row {rid!r} with code {rc}")
+
+        def call_row_dispatch_batch(
+            addresses: list[int], rid: str, threads: int, count: int
+        ) -> None:
+            arr = _get_addr_arr(addresses)
+            r_idx = row_index_map.get(rid, 0)
+            if c_helper is not None and fn_ptr_val:
+                rc = c_helper.ci_batch_row_dispatch(
+                    ctypes.c_void_p(fn_ptr_val),
+                    arr,
+                    ctypes.c_int64(r_idx),
+                    ctypes.c_int(threads),
+                    ctypes.c_int64(count),
+                )
+                if rc != 0:
+                    raise RuntimeError(
+                        f"row_dispatch {sym!r} failed for row {rid!r} with code {rc}"
+                    )
+                return
+            c_ridx = ctypes.c_int64(r_idx)
+            c_thr = ctypes.c_int(threads)
+            for _ in range(count):
+                rc = fn(arr, c_ridx, c_thr)
+                if rc != 0:
+                    raise RuntimeError(
+                        f"row_dispatch {sym!r} failed for row {rid!r} with code {rc}"
+                    )
+
+        return call_row_dispatch, call_row_dispatch_batch
+
+    if convention == "packed_args":
+        sym = str(abi["symbol"])
+        fn = getattr(lib, sym)
+        fn.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        fn.restype = ctypes.c_int
+        fn_ptr_val = ctypes.cast(fn, ctypes.c_void_p).value
+
+        def call_packed(addresses: list[int], _rid: str, _threads: int) -> None:
+            arr = _get_addr_arr(addresses)
+            rc = fn(arr)
+            if rc != 0:
+                raise RuntimeError(f"packed_args {sym!r} returned non-zero status {rc}")
+
+        def call_packed_batch(
+            addresses: list[int], _rid: str, _threads: int, count: int
+        ) -> None:
+            arr = _get_addr_arr(addresses)
+            if c_helper is not None and fn_ptr_val:
+                rc = c_helper.ci_batch_packed(
+                    ctypes.c_void_p(fn_ptr_val),
+                    arr,
+                    ctypes.c_int64(count),
+                )
+                if rc != 0:
+                    raise RuntimeError(f"packed_args {sym!r} returned non-zero status {rc}")
+                return
+            for _ in range(count):
+                rc = fn(arr)
+                if rc != 0:
+                    raise RuntimeError(f"packed_args {sym!r} returned non-zero status {rc}")
+
+        return call_packed, call_packed_batch
+
+    typed_fn, typed_batch_fn = _bind_typed_ctypes_entry_with_batch(
+        lib, abi, build_dir=build_dir, profile=profile
+    )
+
+    def call_default_typed(addresses: list[int], _rid: str, _threads: int) -> None:
+        typed_fn(addresses)
+
+    def call_default_typed_batch(
+        addresses: list[int], _rid: str, _threads: int, count: int
+    ) -> None:
+        typed_batch_fn(addresses, count)
+
+    return call_default_typed, call_default_typed_batch
 
 
 def _build_library_invoker(
@@ -876,59 +1410,8 @@ def _build_library_invoker(
     row_ids: list[str],
 ) -> Callable[[list[int], str, int], None]:
     """Support row_dispatch (`int fn(void **args, int64_t row_idx, int threads)`), packed_args, or typed C ABIs."""
-    convention = payload_doc.get("calling_convention") or abi.get("calling_convention")
-    row_symbols = payload_doc.get("row_symbols") or abi.get("row_symbols")
-    row_index_map = {rid: idx for idx, rid in enumerate(row_ids)}
-
-    if isinstance(row_symbols, Mapping) and row_symbols:
-        per_row_fns = {
-            str(rid): _bind_typed_ctypes_entry(lib, abi, str(sym))
-            for rid, sym in row_symbols.items()
-        }
-
-        def call_by_symbol(addresses: list[int], rid: str, _threads: int) -> None:
-            per_row_fns[rid](addresses)
-
-        return call_by_symbol
-
-    dispatch_sym = payload_doc.get("dispatch_symbol") or abi.get("dispatch_symbol")
-    if convention == "row_dispatch" or dispatch_sym:
-        sym = str(dispatch_sym or abi["symbol"])
-        fn = getattr(lib, sym)
-        fn.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int64, ctypes.c_int]
-        fn.restype = ctypes.c_int
-
-        def call_row_dispatch(addresses: list[int], rid: str, threads: int) -> None:
-            n = len(addresses)
-            arr = (ctypes.c_void_p * n)(*addresses)
-            r_idx = row_index_map.get(rid, 0)
-            rc = fn(arr, ctypes.c_int64(r_idx), ctypes.c_int(threads))
-            if rc != 0:
-                raise RuntimeError(f"row_dispatch {sym!r} failed for row {rid!r} with code {rc}")
-
-        return call_row_dispatch
-
-    if convention == "packed_args":
-        sym = str(abi["symbol"])
-        fn = getattr(lib, sym)
-        fn.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
-        fn.restype = ctypes.c_int
-
-        def call_packed(addresses: list[int], _rid: str, _threads: int) -> None:
-            n = len(addresses)
-            arr = (ctypes.c_void_p * n)(*addresses)
-            rc = fn(arr)
-            if rc != 0:
-                raise RuntimeError(f"packed_args {sym!r} returned non-zero status {rc}")
-
-        return call_packed
-
-    typed_fn = _bind_typed_ctypes_entry(lib, abi)
-
-    def call_default_typed(addresses: list[int], _rid: str, _threads: int) -> None:
-        typed_fn(addresses)
-
-    return call_default_typed
+    single_fn, _ = _build_library_invoker_with_batch(lib, abi, payload_doc, row_ids)
+    return single_fn
 
 
 def _run_with_weft_bench_oracle(
@@ -1069,6 +1552,8 @@ def _run_with_weft_bench_oracle(
         cpp_path = fixture_dir / "fixture.cpp"
         cpp_path.write_text(cpp_code, encoding="utf-8")
         tmp_so_path = fixture_dir / f"fixture.{os.getpid()}.so"
+        shim_root = fixture_cache_dir.parent if fixture_cache_dir is not None else work_dir
+        _, _, omp_shim_ldflags = prepare_omp_shim(shim_root)
 
         build_cmd = [
             *cxx_cmd,
@@ -1083,6 +1568,7 @@ def _run_with_weft_bench_oracle(
             f"-I{NATIVE}",
             f"-I{fixture_dir}",
             str(cpp_path),
+            *omp_shim_ldflags,
             *lib_flags,
             *extra_ldflags,
             "-lm",
@@ -1090,7 +1576,8 @@ def _run_with_weft_bench_oracle(
             "-o",
             str(tmp_so_path),
         ]
-        proc = subprocess.run(build_cmd, capture_output=True, text=True, check=False)
+        with unpinned_build_affinity(profile):
+            proc = subprocess.run(build_cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise RuntimeError(
                 f"Failed to compile weft_bench oracle fixture ({proc.returncode}): {proc.stderr}"
@@ -1168,9 +1655,25 @@ def _run_with_weft_bench_oracle(
                         f"{err_buf.value.decode('utf-8', errors='replace')}"
                     )
 
+            batch_method = getattr(compiled, "invoke_batch", None)
+
             def invoke_row(rid: str) -> None:
                 for addr_vec in captured_calls:
                     compiled.invoke(addr_vec, rid, profile.threads)
+
+            def invoke_batch_row(rid: str, repeat_count: int) -> None:
+                count = int(repeat_count)
+                if count <= 0:
+                    return
+                if callable(batch_method):
+                    for addr_vec in captured_calls:
+                        batch_method(addr_vec, rid, profile.threads, count)
+                else:
+                    for _ in range(count):
+                        for addr_vec in captured_calls:
+                            compiled.invoke(addr_vec, rid, profile.threads)
+
+            invoke_row.batch = invoke_batch_row  # type: ignore[attr-defined]
 
             outcome_box["value"] = session_body(invoke_row, reset_oracle, check_oracle)
             if save_outputs:
@@ -1405,8 +1908,14 @@ def measure(request: Mapping[str, Any]) -> dict[str, Any]:
                     reset_oracle()
                     invoke_row(rid)
                     check_oracle()
+                    batch_cb = getattr(invoke_row, "batch", None)
                     probe = sample_adaptive_batches(
                         lambda r=rid: invoke_row(r),
+                        invoke_batch_fn=(
+                            (lambda cnt, r=rid: batch_cb(r, cnt))
+                            if callable(batch_cb)
+                            else None
+                        ),
                         warmup=1,
                         samples=2,
                         min_batch_ms=min_batch_ms,
@@ -1427,9 +1936,15 @@ def measure(request: Mapping[str, Any]) -> dict[str, Any]:
             receipts: list[dict[str, Any]] = []
             measurements_out: list[dict[str, Any]] = []
 
+            batch_cb = getattr(invoke_row, "batch", None)
             for mode, rid in planned_runs:
                 timing = sample_adaptive_batches(
                     lambda r=rid: invoke_row(r),
+                    invoke_batch_fn=(
+                        (lambda cnt, r=rid: batch_cb(r, cnt))
+                        if callable(batch_cb)
+                        else None
+                    ),
                     warmup=warmup,
                     samples=samples,
                     min_batch_ms=min_batch_ms,

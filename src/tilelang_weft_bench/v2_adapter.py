@@ -30,10 +30,14 @@ from .compilerinfra_adapter import (
     _compile_cimeas_callable,
     _run_with_weft_bench_oracle,
     bind_homogeneous_cpus,
+    prepare_omp_shim,
     sample_adaptive_batches,
     unpack_and_verify_cimeas,
+    unpinned_compiler_subprocesses,
     validate_safe_output_path,
 )
+
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 
 def resolve_tilelang_library(library: str | Path | None = None) -> Path:
@@ -173,18 +177,20 @@ def build_root_ir(
     source: str,
     symbol: str,
     constexprs: Mapping[str, Any] | None = None,
+    num_cpu_threads: int | None = None,
 ) -> bytes:
     """Import a catalog module binding or standalone Python kernel file into `tl_tile` Root MLIR bytes."""
     mod_spec, file_path = normalize_kernel_source(source)
     const_map = dict(constexprs or {})
     if mod_spec is not None:
-        return compiler.root_ir(
-            {
-                "source": mod_spec,
-                "symbol": str(symbol),
-                "constexprs": const_map,
-            }
-        )
+        descriptor: dict[str, Any] = {
+            "source": mod_spec,
+            "symbol": str(symbol),
+            "constexprs": const_map,
+        }
+        if num_cpu_threads is not None:
+            descriptor["num_cpu_threads"] = int(num_cpu_threads)
+        return compiler.root_ir(descriptor)
 
     assert file_path is not None
     spec = importlib.util.spec_from_file_location(f"_tl_v2_user_{file_path.stem}", file_path)
@@ -202,11 +208,18 @@ def build_root_ir(
         return compiler.root_ir(raw_factory.to_payload())
 
     sig = inspect.signature(raw_factory)
-    if const_map or any(
+    call_kwargs = dict(const_map)
+    if num_cpu_threads is not None:
+        if "num_cpu_threads" in sig.parameters and "num_cpu_threads" not in call_kwargs:
+            call_kwargs["num_cpu_threads"] = int(num_cpu_threads)
+        elif "cpu_num_threads" in sig.parameters and "cpu_num_threads" not in call_kwargs:
+            call_kwargs["cpu_num_threads"] = int(num_cpu_threads)
+
+    if call_kwargs or any(
         p.default is inspect.Parameter.empty
         for p in sig.parameters.values()
     ):
-        produced = raw_factory(**const_map)
+        produced = raw_factory(**call_kwargs)
     else:
         produced = raw_factory
     if hasattr(produced, "prim_func") and hasattr(produced.prim_func, "to_payload"):
@@ -214,6 +227,21 @@ def build_root_ir(
     if hasattr(produced, "to_payload"):
         return compiler.root_ir(produced.to_payload())
     return compiler.root_ir(produced)
+
+
+def _root_ir_from_binding(
+    compiler: Any,
+    binding: Mapping[str, Any],
+    profile: TargetProfile,
+) -> bytes:
+    """Build Root MLIR from a catalog/candidate binding, forwarding `num_cpu_threads`."""
+    return build_root_ir(
+        compiler,
+        source=str(binding["source"]),
+        symbol=str(binding["symbol"]),
+        constexprs=binding.get("constexprs"),
+        num_cpu_threads=int(binding.get("num_cpu_threads", profile.threads)),
+    )
 
 
 def _infer_artifact_evidence(
@@ -286,7 +314,8 @@ def export_cimeas_diagnostics(
                 rt_target = comp.runtime("weft", "binding.target").Target()
                 t_key = rt_target.profile(max(1, int(threads)))
                 art = rt_target.materialize(pkg, t_key)
-                art._ensure_built()
+                with unpinned_compiler_subprocesses(profile, profile.cpus):
+                    art._ensure_built()
                 target_source = art.target_source
                 physical_ir = art.physical_ir
         except Exception:
@@ -588,12 +617,7 @@ class TileLangV2Adapter:
                 )
                 explain_report = None
             else:
-                root_bytes = build_root_ir(
-                    compiler,
-                    source=str(binding["source"]),
-                    symbol=str(binding["symbol"]),
-                    constexprs=binding.get("constexprs"),
-                )
+                root_bytes = _root_ir_from_binding(compiler, binding, scoped_profile)
                 cimeas_bytes, explain_report = compiler.compile_measured(root_bytes, exit="weft")
                 header, payload = unpack_cimeas(cimeas_bytes)
                 if raw_impl_opts.get("save_cimeas", False):
@@ -673,8 +697,14 @@ class TileLangV2Adapter:
                     MIN_TIMED_BATCH_MS,
                     float(getattr(meas_obj, "min_batch_ms", 0.0) or MIN_TIMED_BATCH_MS),
                 )
+                batch_cb = getattr(invoke_row, "batch", None)
                 timing = sample_adaptive_batches(
                     lambda r=rid: invoke_row(r),
+                    invoke_batch_fn=(
+                        (lambda cnt, r=rid: batch_cb(r, cnt))
+                        if callable(batch_cb) and not needs_reset_each
+                        else None
+                    ),
                     warmup=int(meas_obj.warmup),
                     samples=int(meas_obj.samples),
                     min_batch_ms=min_floor,
@@ -749,6 +779,8 @@ class TileLangV2Adapter:
         impl_name = str(
             (target.settings or {}).get("source_implementation") or "tilelang"
         )
+        out_root = Path(executor.local).parent.parent.resolve()
+        _, omp_env, _ = prepare_omp_shim(out_root)
         req_payload = {
             "case": asdict(case),
             "name": impl_name,
@@ -757,14 +789,14 @@ class TileLangV2Adapter:
                 "settings": target.settings,
                 "implementations": target.implementations,
             },
-            "output": str(Path(executor.local).parent.parent.resolve()),
+            "output": str(out_root),
         }
         req_path = executor.write("v2-compat-request.json", json.dumps(req_payload, indent=2))
         artifact_dir = Path(executor.local) / "artifact"
         return PreparedRun(
             argv=[python_exe, "-m", "tilelang_weft_bench.v2_adapter", "--compat-worker", req_path],
             cwd=str(executor.workspace),
-            env={"PYTHONDONTWRITEBYTECODE": "1"},
+            env={"PYTHONDONTWRITEBYTECODE": "1", **omp_env},
             artifacts={"weft": str(artifact_dir.resolve())},
             contract={"producer": self.producer, "entry": "v2-measured"},
         )
