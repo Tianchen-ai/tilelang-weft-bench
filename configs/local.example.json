@@ -15,13 +15,13 @@
       "projection_weights": "model-default"
     },
     "triton_runtime": {
-      "include": "/opt/tilelang-env/lib/python3.11/site-packages/weft_core/include",
-      "library": "/opt/tilelang-env/lib/python3.11/site-packages/weft_core/lib/libweft_runtime.so"
+      "include": "/opt/tilelang-v2/lib/python3.12/site-packages/weft_core/include",
+      "library": "/opt/tilelang-v2/lib/python3.12/site-packages/weft_core/lib/libweft_runtime.so"
     },
     "implementations": {
       "tilelang": {
-        "factory": "weft_bench.adapters.triton_jit:TileLangJitAdapter",
-        "python": "/opt/tilelang-env/bin/python",
+        "factory": "tilelang_weft_bench.v2_adapter:TileLangV2Adapter",
+        "python": "/opt/tilelang-v2/bin/python",
         "toolchain": {}
       }
     }
@@ -41,28 +41,106 @@
     "sg2044": {
       "catalog": "sg2044",
       "target": {"architecture": "riscv64", "march": "rv64gcv_zfh_zvfh", "vlen_bits": 128},
-      "deployment": {"host": "sg2044", "workspace": "/opt/tilelang-weft-bench/output/workers", "cpus": [0]},
+      "deployment": {"host": "<user>@<host>", "workspace": "/opt/tilelang-weft-bench/output/workers/sg2044", "cpus": [0]},
       "projection_activation_contracts": {"q8_k": "extrema-lo-rtne"},
+      "quantization_contracts": {"q8_k": "extrema-lo-rtne"},
       "baselines": {"operators": "output/baselines/sg2044"}
+    },
+    "sg2044-8t": {
+      "catalog": "sg2044-8t",
+      "threads": 8,
+      "env": {"OMP_NUM_THREADS": "8", "OMP_DYNAMIC": "FALSE"},
+      "target": {"architecture": "riscv64", "march": "rv64gcv_zfh_zvfh", "vlen_bits": 128},
+      "deployment": {"host": "<user>@<host>", "workspace": "/opt/tilelang-weft-bench/output/workers/sg2044-8t", "cpus": [0, 1, 2, 3, 4, 5, 6, 7]},
+      "projection_activation_contracts": {"q8_k": "extrema-lo-rtne"},
+      "quantization_contracts": {"q8_k": "extrema-lo-rtne"},
+      "baselines": {"operators": "output/baselines/sg2044-8t"}
     },
     "k1": {
       "catalog": "k1",
-      "target": {"architecture": "riscv64", "march": "rv64gcv_zfh_zvfh", "vlen_bits": 256},
-      "deployment": {"host": "k1", "workspace": "/opt/tilelang-weft-bench/output/workers", "cpus": [0]},
+      "target": {"architecture": "riscv64", "march": "rv64gcv_zfh_zvfh_zba", "vlen_bits": 256},
+      "capabilities": ["spacemit-ime1"],
+      "deployment": {"host": "<user>@<host>", "workspace": "/data/tilelang-weft-bench/output/workers/k1", "cpus": [0]},
       "projection_activation_contracts": {"q8_k": "extrema-lo-rtne"},
+      "quantization_contracts": {"q8_k": "extrema-lo-rtne"},
       "baselines": {"operators": "output/baselines/k1"}
+    },
+    "k1-4t": {
+      "catalog": "k1-4t",
+      "threads": 4,
+      "env": {"OMP_NUM_THREADS": "4", "OMP_DYNAMIC": "FALSE"},
+      "target": {"architecture": "riscv64", "march": "rv64gcv_zfh_zvfh_zba", "vlen_bits": 256},
+      "capabilities": ["spacemit-ime1"],
+      "deployment": {"host": "<user>@<host>", "workspace": "/data/tilelang-weft-bench/output/workers/k1-4t", "cpus": [0, 1, 2, 3]},
+      "projection_activation_contracts": {"q8_k": "extrema-lo-rtne"},
+      "quantization_contracts": {"q8_k": "extrema-lo-rtne"},
+      "baselines": {"operators": "output/baselines/k1-4t"}
+    },
+    "k3-x100": {
+      "catalog": "k3-x100",
+      "target": {"architecture": "riscv64", "march": "rv64gcv_zfh_zvfh_zba", "vlen_bits": 256},
+      "deployment": {"host": "<user>@<host>", "workspace": "/opt/tilelang-weft-bench/output/workers/k3-x100", "cpus": [0]},
+      "projection_activation_contracts": {"q8_k": "extrema-lo-rtne"},
+      "quantization_contracts": {"q8_k": "extrema-lo-rtne"},
+      "baselines": {"operators": "output/baselines/k3-x100"}
+    },
+    "k3-x100-8t": {
+      "catalog": "k3-x100-8t",
+      "threads": 8,
+      "env": {"OMP_NUM_THREADS": "8", "OMP_DYNAMIC": "FALSE"},
+      "target": {"architecture": "riscv64", "march": "rv64gcv_zfh_zvfh_zba", "vlen_bits": 256},
+      "deployment": {"host": "<user>@<host>", "workspace": "/opt/tilelang-weft-bench/output/workers/k3-x100-8t", "cpus": [0, 1, 2, 3, 4, 5, 6, 7]},
+      "projection_activation_contracts": {"q8_k": "extrema-lo-rtne"},
+      "quantization_contracts": {"q8_k": "extrema-lo-rtne"},
+      "baselines": {"operators": "output/baselines/k3-x100-8t"}
     },
     "k3-a100": {
       "catalog": "k3-a100",
-      "target": {"architecture": "riscv64", "march": "rv64gcv_zfh_zvfh", "vlen_bits": 1024},
+      "target": {"architecture": "riscv64", "march": "rv64gcv_zfh_zvfh_zba", "vlen_bits": 1024},
+      "capabilities": ["spacemit-ime2"],
       "deployment": {
-        "host": "k3",
-        "workspace": "/opt/tilelang-weft-bench/output/workers",
+        "host": "<user>@<host>",
+        "workspace": "/opt/tilelang-weft-bench/output/workers/k3-a100",
         "cpus": [8],
         "launch_prefix": ["bash", "-c", "printf '%s' \"$$\" > /proc/set_ai_thread && exec \"$@\"", "weft-ai"]
       },
       "projection_activation_contracts": {"q8_k": "extrema-lo-rtne"},
+      "quantization_contracts": {"q8_k": "extrema-lo-rtne"},
       "baselines": {"operators": "output/baselines/k3-a100"}
+    },
+    "k3-a100-8t": {
+      "catalog": "k3-a100-8t",
+      "threads": 8,
+      "env": {"OMP_NUM_THREADS": "8", "OMP_DYNAMIC": "FALSE"},
+      "target": {"architecture": "riscv64", "march": "rv64gcv_zfh_zvfh_zba", "vlen_bits": 1024},
+      "capabilities": ["spacemit-ime2"],
+      "deployment": {
+        "host": "<user>@<host>",
+        "workspace": "/opt/tilelang-weft-bench/output/workers/k3-a100-8t",
+        "cpus": [8, 9, 10, 11, 12, 13, 14, 15],
+        "launch_prefix": ["bash", "-c", "printf '%s' \"$$\" > /proc/set_ai_thread && exec \"$@\"", "weft-ai"]
+      },
+      "projection_activation_contracts": {"q8_k": "extrema-lo-rtne"},
+      "quantization_contracts": {"q8_k": "extrema-lo-rtne"},
+      "baselines": {"operators": "output/baselines/k3-a100-8t"}
+    },
+    "v100": {
+      "catalog": "v100",
+      "target": {"architecture": "riscv64", "march": "rv64gcv_zfh_zvfh_zba_zfbfmin_zvfbfmin_zvfbfwma", "vlen_bits": 256},
+      "deployment": {"host": "<user>@<host>", "workspace": "/mnt/data2/tilelang-weft-bench/output/workers/v100", "cpus": [0]},
+      "projection_activation_contracts": {"q8_k": "extrema-lo-rtne"},
+      "quantization_contracts": {"q8_k": "extrema-lo-rtne"},
+      "baselines": {"operators": "output/baselines/v100"}
+    },
+    "v100-8t": {
+      "catalog": "v100-8t",
+      "threads": 8,
+      "env": {"OMP_NUM_THREADS": "8", "OMP_DYNAMIC": "FALSE"},
+      "target": {"architecture": "riscv64", "march": "rv64gcv_zfh_zvfh_zba_zfbfmin_zvfbfmin_zvfbfwma", "vlen_bits": 256},
+      "deployment": {"host": "<user>@<host>", "workspace": "/mnt/data2/tilelang-weft-bench/output/workers/v100-8t", "cpus": [0, 1, 2, 3, 4, 5, 6, 7]},
+      "projection_activation_contracts": {"q8_k": "extrema-lo-rtne"},
+      "quantization_contracts": {"q8_k": "extrema-lo-rtne"},
+      "baselines": {"operators": "output/baselines/v100-8t"}
     }
   }
 }

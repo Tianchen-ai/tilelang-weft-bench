@@ -1,12 +1,13 @@
 {
   "q4_k_projection_decode": {
-    "source": "module:tilelang.weft.kernels.row_partials",
-    "symbol": "scale_projection",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
     "constexprs": {
       "M": 1,
       "N": 4096,
       "K": 4096,
       "format": "Q4_K",
+      "activation": "Q8_K",
       "extreme_policy": "extrema",
       "inverse_policy": "reciprocal"
     },
@@ -14,48 +15,46 @@
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 8,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y"
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
     }
   },
   "q4_k_projection_prefill": {
-    "source": "module:tilelang.weft.kernels.panel_projection",
-    "symbol": "staged_affine",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
     "constexprs": {
       "M": 128,
       "N": 4096,
       "K": 4096,
       "format": "Q4_K",
-      "staged_columns": 64,
-      "block_k": 256,
-      "batch_rows": 16,
-      "columns": 16
+      "activation": "Q8_K",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 32,
-      "unroll": 2,
-      "pipeline_depth": 1,
-      "pointwise_issue_copies": 1,
-      "max_widening_combine_groups": 2
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y"
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
     }
   },
   "gemm_f32": {
@@ -65,30 +64,16 @@
       "M": 128,
       "N": 256,
       "K": 256,
-      "tile_m": 64,
-      "tile_n": 16,
-      "rows": 4,
-      "columns": 4
+      "engine": "auto"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "X": "X",
       "W": "W",
       "Y": "Y"
-    },
-    "toolchain": {
-      "cflags": [
-        "-fslp-vectorize"
-      ]
     }
   },
   "q8_0_quantize": {
@@ -97,13 +82,13 @@
     "constexprs": {
       "M": 1,
       "K": 4096,
-      "format": "Q8_0"
+      "format": "Q8_0",
+      "inverse_policy": "reciprocal"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {},
     "arguments": {
       "X": "X",
       "Output": "Y"
@@ -115,13 +100,13 @@
     "constexprs": {
       "M": 1,
       "K": 4096,
-      "format": "Q8_1"
+      "format": "Q8_1",
+      "inverse_policy": "reciprocal"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {},
     "arguments": {
       "X": "X",
       "Output": "Y"
@@ -134,202 +119,181 @@
       "M": 1,
       "K": 4096,
       "format": "Q8_K",
-      "extreme_policy": "extrema",
-      "chunk": 64
+      "inverse_policy": "reciprocal",
+      "extreme_policy": "extrema"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "unroll": 1,
-      "lmul_eighths": 16,
-      "pipeline_depth": 1,
-      "pointwise_issue_copies": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "X": "X",
       "Output": "Y"
     }
   },
   "iq1_m_dot": {
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Output": "Y",
-      "Grid": "grid",
-      "Signs": "signs"
-    },
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
+    "source": "module:tilelang.weft.kernels.packed",
     "symbol": "vec_dot",
     "constexprs": {
       "M": 1,
       "K": 4096,
       "format": "IQ1_M",
-      "groups_per_step": 16
-    },
-    "backend_options": {
-      "lmul_eighths": 64,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
+      "activation": "Q8_K"
     },
     "grid": [
       1
     ],
-    "num_cpu_threads": 1
-  },
-  "iq1_m_dot_rows": {
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
-    "symbol": "vec_dot",
-    "constexprs": {
-      "M": 4096,
-      "K": 4096,
-      "format": "IQ1_M",
-      "rows_per_program": 1,
-      "groups_per_step": 16
-    },
-    "grid": [
-      4096
-    ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 32,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
       "Output": "Y",
       "Grid": "grid",
       "Signs": "signs",
-      "HalfBits": "f16_bits"
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
     }
   },
-  "iq1_s_dot": {
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
-    "symbol": "iq1_planes",
+  "iq1_m_dot_rows": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
-      "M": 1,
+      "M": 4096,
       "K": 4096,
-      "groups_per_step": 8
+      "format": "IQ1_M",
+      "activation": "Q8_K"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 64,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
       "Output": "Y",
-      "Grid": "grid"
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
+    }
+  },
+  "iq1_s_dot": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
+    "constexprs": {
+      "M": 1,
+      "K": 4096,
+      "format": "IQ1_S",
+      "activation": "Q8_K"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
     }
   },
   "iq1_s_dot_rows": {
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
+    "source": "module:tilelang.weft.kernels.packed",
     "symbol": "vec_dot",
     "constexprs": {
       "M": 4096,
       "K": 4096,
       "format": "IQ1_S",
-      "groups_per_step": 8
+      "activation": "Q8_K"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 64,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
       "Output": "Y",
       "Grid": "grid",
       "Signs": "signs",
-      "HalfBits": "f16_bits"
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
     }
   },
   "iq2_s_dot": {
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
-    "symbol": "scaled_entries",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 1,
       "K": 4096,
-      "format": "IQ2_S"
+      "format": "IQ2_S",
+      "activation": "Q8_K"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 16,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "partial_combine_policy": "independent-multilevel",
-      "record_axis_policy": "within-record"
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
       "Output": "Y",
-      "Grid": "grid"
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
     }
   },
   "iq2_s_dot_rows": {
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
-    "symbol": "scaled_entries",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 4096,
       "K": 4096,
-      "format": "IQ2_S"
+      "format": "IQ2_S",
+      "activation": "Q8_K"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 32,
-      "pipeline_depth": 1
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
       "Output": "Y",
-      "Grid": "grid"
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
     }
   },
   "iq2_xs_dot": {
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
+    "source": "module:tilelang.weft.kernels.packed",
     "symbol": "vec_dot",
     "constexprs": {
       "M": 1,
       "K": 4096,
       "format": "IQ2_XS",
-      "groups_per_step": 16
+      "activation": "Q8_K"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 64,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "pointwise_issue_copies": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
@@ -343,40 +307,18 @@
     }
   },
   "iq2_xs_dot_rows": {
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
+    "source": "module:tilelang.weft.kernels.packed",
     "symbol": "vec_dot",
     "constexprs": {
       "M": 4096,
       "K": 4096,
       "format": "IQ2_XS",
-      "rows_per_program": 1,
-      "groups_per_step": 16
+      "activation": "Q8_K"
     },
     "grid": [
-      4096
+      1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 32,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Output": "Y",
-      "Grid": "grid",
-      "Signs": "signs",
-      "HalfBits": "f16_bits"
-    }
-  },
-  "iq2_xxs_dot": {
-    "symbol": "vec_dot",
-    "constexprs": {
-      "M": 1,
-      "K": 4096,
-      "format": "IQ2_XXS"
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
@@ -387,180 +329,182 @@
       "Scale": "scale",
       "HalfBits": "f16_bits",
       "Powers": "powers"
-    },
-    "backend_options": {
-      "lmul_eighths": 64,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "pointwise_issue_copies": 1
+    }
+  },
+  "iq2_xxs_dot": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
+    "constexprs": {
+      "M": 1,
+      "K": 4096,
+      "format": "IQ2_XXS",
+      "activation": "Q8_K"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "source": "module:tilelang.weft.kernels.indexed_lanes"
-  },
-  "iq2_xxs_dot_rows": {
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
-    "symbol": "vec_dot",
-    "constexprs": {
-      "M": 4096,
-      "K": 4096,
-      "format": "IQ2_XXS",
-      "rows_per_program": 1
-    },
-    "grid": [
-      4096
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 32,
-      "pipeline_depth": 1
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
       "Output": "Y",
       "Grid": "grid",
       "Signs": "signs",
-      "HalfBits": "f16_bits"
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
     }
   },
-  "iq3_s_dot": {
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
-    "symbol": "scaled_entries",
+  "iq2_xxs_dot_rows": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
-      "M": 1,
+      "M": 4096,
       "K": 4096,
-      "format": "IQ3_S"
+      "format": "IQ2_XXS",
+      "activation": "Q8_K"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 32,
-      "pipeline_depth": 1
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
       "Output": "Y",
-      "Grid": "grid"
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
+    }
+  },
+  "iq3_s_dot": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
+    "constexprs": {
+      "M": 1,
+      "K": 4096,
+      "format": "IQ3_S",
+      "activation": "Q8_K"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
     }
   },
   "iq3_s_dot_rows": {
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
-    "symbol": "scaled_entries",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 4096,
       "K": 4096,
       "format": "IQ3_S",
-      "rows_per_program": 1
-    },
-    "grid": [
-      4096
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 32,
-      "pipeline_depth": 1
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Output": "Y",
-      "Grid": "grid"
-    },
-    "toolchain": {
-      "cflags": [
-        "-fslp-vectorize"
-      ]
-    }
-  },
-  "iq3_xxs_dot": {
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
-    "symbol": "xxs_subgroups",
-    "constexprs": {
-      "M": 1,
-      "K": 4096
+      "activation": "Q8_K"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 64,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
       "Output": "Y",
       "Grid": "grid",
-      "Signs": "signs"
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
+    }
+  },
+  "iq3_xxs_dot": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
+    "constexprs": {
+      "M": 1,
+      "K": 4096,
+      "format": "IQ3_XXS",
+      "activation": "Q8_K"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
     }
   },
   "iq3_xxs_dot_rows": {
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
-    "symbol": "xxs_subgroups",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 4096,
       "K": 4096,
-      "rows_per_program": 4
+      "format": "IQ3_XXS",
+      "activation": "Q8_K"
     },
     "grid": [
-      1024
+      1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
       "Output": "Y",
       "Grid": "grid",
-      "Signs": "signs"
-    },
-    "toolchain": {
-      "cflags": [
-        "-fslp-vectorize"
-      ]
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
     }
   },
   "iq4_nl_dot": {
-    "symbol": "block32",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 1,
       "K": 4096,
       "format": "IQ4_NL",
-      "records": 1,
-      "partials": 1
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Output": "Y",
-      "Codebook": "codebook",
-      "Scale": "scale"
-    },
-    "backend_options": {
-      "lmul_eighths": 8,
-      "native_loop_alignment": 0,
-      "unroll": 1,
-      "pipeline_depth": 1
+      "activation": "Q8_0"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "source": "module:tilelang.weft.kernels.subblock_partials"
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
+    }
   },
   "iq4_nl_dot_rows": {
     "source": "module:tilelang.weft.kernels.packed",
@@ -569,14 +513,12 @@
       "M": 4096,
       "K": 4096,
       "format": "IQ4_NL",
-      "activation": "Q8_0",
-      "rows": 1
+      "activation": "Q8_0"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {},
     "arguments": {
       "Weights": "W",
       "Activation": "X",
@@ -590,79 +532,79 @@
     }
   },
   "iq4_xs_dot": {
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
-    "symbol": "scaled_entries",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 1,
       "K": 4096,
-      "format": "IQ4_XS"
+      "format": "IQ4_XS",
+      "activation": "Q8_K"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 32,
-      "pipeline_depth": 1
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
       "Output": "Y",
-      "Grid": "codebook"
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
     }
   },
   "iq4_xs_dot_rows": {
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
-    "symbol": "scaled_entries",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 4096,
       "K": 4096,
       "format": "IQ4_XS",
-      "rows_per_program": 1
-    },
-    "grid": [
-      4096
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 32,
-      "pipeline_depth": 1
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Output": "Y",
-      "Grid": "codebook"
-    }
-  },
-  "mxfp4_dot": {
-    "symbol": "block32",
-    "constexprs": {
-      "M": 1,
-      "K": 4096,
-      "format": "MXFP4",
-      "records": 1,
-      "partials": 1
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Output": "Y",
-      "Codebook": "codebook",
-      "Scale": "scale"
-    },
-    "backend_options": {
-      "lmul_eighths": 8,
-      "native_loop_alignment": 0,
-      "unroll": 1,
-      "pipeline_depth": 1
+      "activation": "Q8_K"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "source": "module:tilelang.weft.kernels.subblock_partials"
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
+    }
+  },
+  "mxfp4_dot": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
+    "constexprs": {
+      "M": 1,
+      "K": 4096,
+      "format": "MXFP4",
+      "activation": "Q8_0"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
+    }
   },
   "mxfp4_dot_rows": {
     "source": "module:tilelang.weft.kernels.packed",
@@ -671,14 +613,12 @@
       "M": 4096,
       "K": 4096,
       "format": "MXFP4",
-      "activation": "Q8_0",
-      "rows": 1
+      "activation": "Q8_0"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {},
     "arguments": {
       "Weights": "W",
       "Activation": "X",
@@ -692,224 +632,218 @@
     }
   },
   "nvfp4_dot": {
-    "symbol": "window_dot",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 1,
       "K": 4096,
       "format": "NVFP4",
-      "rows_per_program": 1
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Output": "Y",
-      "Codebook": "codebook",
-      "Scale": "scale"
-    },
-    "backend_options": {
-      "lmul_eighths": 16,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
+      "activation": "Q8_0"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "source": "module:tilelang.weft.kernels.subblock_partials"
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
+    }
   },
   "nvfp4_dot_rows": {
-    "symbol": "window_dot",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 4096,
       "K": 4096,
       "format": "NVFP4",
-      "rows_per_program": 1
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Output": "Y",
-      "Codebook": "codebook",
-      "Scale": "scale"
-    },
-    "backend_options": {
-      "lmul_eighths": 16,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
-    "grid": [
-      4096
-    ],
-    "num_cpu_threads": 1,
-    "source": "module:tilelang.weft.kernels.subblock_partials"
-  },
-  "q1_0_dot": {
-    "source": "module:tilelang.weft.kernels.subblock_partials",
-    "symbol": "window_dot",
-    "constexprs": {
-      "M": 1,
-      "K": 4096,
-      "format": "Q1_0",
-      "rows_per_program": 1
+      "activation": "Q8_0"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 4,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
       "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
       "Codebook": "codebook",
-      "Scale": "scale"
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
+    }
+  },
+  "q1_0_dot": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
+    "constexprs": {
+      "M": 1,
+      "K": 4096,
+      "format": "Q1_0",
+      "activation": "Q8_0"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
     }
   },
   "q1_0_dot_rows": {
-    "source": "module:tilelang.weft.kernels.subblock_partials",
-    "symbol": "window_dot",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 4096,
       "K": 4096,
       "format": "Q1_0",
-      "rows_per_program": 4096
+      "activation": "Q8_0"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 4,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
       "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
       "Codebook": "codebook",
-      "Scale": "scale"
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
     }
   },
   "q2_k_dot": {
-    "source": "module:tilelang.weft.kernels.row_partials",
-    "symbol": "q2_lanes",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 1,
-      "K": 4096
+      "K": 4096,
+      "format": "Q2_K",
+      "activation": "Q8_K"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "pipeline_depth": 1,
-      "unroll": 1
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
-      "Output": "Y"
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
     }
   },
   "q2_k_dot_rows": {
-    "source": "module:tilelang.weft.kernels.row_partials",
-    "symbol": "q2_lanes",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 4096,
-      "K": 4096
+      "K": 4096,
+      "format": "Q2_K",
+      "activation": "Q8_K"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "pipeline_depth": 1,
-      "unroll": 1
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
-      "Output": "Y"
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
     }
   },
   "q3_k_dot": {
-    "source": "module:tilelang.weft.kernels.row_partials",
-    "symbol": "scaled_lanes",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 1,
       "K": 4096,
       "format": "Q3_K",
-      "lanes": 32
+      "activation": "Q8_K"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 16,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
-      "Output": "Y"
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
     }
   },
   "q3_k_dot_rows": {
-    "symbol": "scaled_planes",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 4096,
       "K": 4096,
-      "format": "Q3_K"
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Output": "Y"
-    },
-    "backend_options": {
-      "lmul_eighths": 32,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "scalar_load_prime": 1
+      "format": "Q3_K",
+      "activation": "Q8_K"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "source": "module:tilelang.weft.kernels.row_partials"
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
+    }
   },
   "q4_0_dot": {
-    "source": "module:tilelang.weft.kernels.subblock_partials",
-    "symbol": "block32",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 1,
       "K": 4096,
       "format": "Q4_0",
-      "records": 1,
-      "partials": 1
+      "activation": "Q8_0"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "pipeline_depth": 1,
-      "unroll": 1
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
@@ -923,112 +857,93 @@
     }
   },
   "q4_0_dot_rows": {
-    "source": "module:tilelang.weft.kernels.subblock_partials",
-    "symbol": "block32",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 4096,
       "K": 4096,
       "format": "Q4_0",
-      "records": 1,
-      "partials": 1
+      "activation": "Q8_0"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
       "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
       "Codebook": "codebook",
-      "Scale": "scale"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "persistent_providers": {},
-    "preparation": []
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
+    }
   },
   "q4_1_dot": {
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Output": "Y",
-      "Codebook": "codebook",
-      "Scale": "scale"
-    },
-    "source": "module:tilelang.weft.kernels.subblock_partials",
-    "symbol": "block32",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 1,
       "K": 4096,
       "format": "Q4_1",
-      "records": 1,
-      "partials": 1
-    },
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
+      "activation": "Q8_1"
     },
     "grid": [
       1
     ],
-    "num_cpu_threads": 1
-  },
-  "q4_1_dot_rows": {
+    "num_cpu_threads": 1,
     "arguments": {
       "Weights": "W",
       "Activation": "X",
       "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
       "Codebook": "codebook",
-      "Scale": "scale"
-    },
-    "source": "module:tilelang.weft.kernels.subblock_partials",
-    "symbol": "block32",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
+    }
+  },
+  "q4_1_dot_rows": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 4096,
       "K": 4096,
       "format": "Q4_1",
-      "records": 1,
-      "partials": 1
-    },
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1
-  },
-  "q4_k_dot": {
-    "source": "module:tilelang.weft.kernels.row_partials",
-    "symbol": "affine_groups",
-    "constexprs": {
-      "M": 1,
-      "K": 4096,
-      "format": "Q4_K"
+      "activation": "Q8_1"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "unroll": 8,
-      "lmul_eighths": 8,
-      "pipeline_depth": 1,
-      "pointwise_issue_copies": 1,
-      "native_loop_alignment": 0
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
+    }
+  },
+  "q4_k_dot": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
+    "constexprs": {
+      "M": 1,
+      "K": 4096,
+      "format": "Q4_K",
+      "activation": "Q8_K"
     },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
     "arguments": {
       "Weights": "W",
       "Activation": "X",
@@ -1042,24 +957,18 @@
     }
   },
   "q4_k_dot_rows": {
-    "source": "module:tilelang.weft.kernels.row_partials",
-    "symbol": "affine_groups",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 4096,
       "K": 4096,
-      "format": "Q4_K"
+      "format": "Q4_K",
+      "activation": "Q8_K"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "unroll": 8,
-      "lmul_eighths": 8,
-      "pipeline_depth": 1,
-      "pointwise_issue_copies": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
@@ -1073,24 +982,18 @@
     }
   },
   "q5_0_dot": {
-    "source": "module:tilelang.weft.kernels.subblock_partials",
-    "symbol": "block32",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 1,
       "K": 4096,
       "format": "Q5_0",
-      "records": 1,
-      "partials": 1
+      "activation": "Q8_0"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "pipeline_depth": 1,
-      "unroll": 1
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
@@ -1104,104 +1007,93 @@
     }
   },
   "q5_0_dot_rows": {
-    "symbol": "block32",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 4096,
       "K": 4096,
       "format": "Q5_0",
-      "records": 1,
-      "partials": 1
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Output": "Y",
-      "Codebook": "codebook",
-      "Scale": "scale"
-    },
-    "backend_options": {
-      "lmul_eighths": 16,
-      "native_loop_alignment": 0,
-      "unroll": 1,
-      "pipeline_depth": 1
+      "activation": "Q8_0"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "source": "module:tilelang.weft.kernels.subblock_partials"
-  },
-  "q5_1_dot": {
     "arguments": {
       "Weights": "W",
       "Activation": "X",
       "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
       "Codebook": "codebook",
-      "Scale": "scale"
-    },
-    "source": "module:tilelang.weft.kernels.subblock_partials",
-    "symbol": "block32",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
+    }
+  },
+  "q5_1_dot": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 1,
       "K": 4096,
       "format": "Q5_1",
-      "records": 1,
-      "partials": 1
-    },
-    "backend_options": {
-      "lmul_eighths": 16,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
+      "activation": "Q8_1"
     },
     "grid": [
       1
     ],
-    "num_cpu_threads": 1
-  },
-  "q5_1_dot_rows": {
+    "num_cpu_threads": 1,
     "arguments": {
       "Weights": "W",
       "Activation": "X",
       "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
       "Codebook": "codebook",
-      "Scale": "scale"
-    },
-    "source": "module:tilelang.weft.kernels.subblock_partials",
-    "symbol": "block32",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
+    }
+  },
+  "q5_1_dot_rows": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 4096,
       "K": 4096,
       "format": "Q5_1",
-      "records": 1,
-      "partials": 1
-    },
-    "backend_options": {
-      "lmul_eighths": 16,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1
-  },
-  "q5_k_dot": {
-    "source": "module:tilelang.weft.kernels.row_partials",
-    "symbol": "affine_groups",
-    "constexprs": {
-      "M": 1,
-      "K": 4096
+      "activation": "Q8_1"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "pipeline_depth": 1
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
+    }
+  },
+  "q5_k_dot": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
+    "constexprs": {
+      "M": 1,
+      "K": 4096,
+      "format": "Q5_K",
+      "activation": "Q8_K"
     },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
     "arguments": {
       "Weights": "W",
       "Activation": "X",
@@ -1215,51 +1107,43 @@
     }
   },
   "q5_k_dot_rows": {
-    "source": "module:tilelang.weft.kernels.row_partials",
-    "symbol": "affine_groups",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 4096,
       "K": 4096,
-      "format": "Q5_K"
+      "format": "Q5_K",
+      "activation": "Q8_K"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 1,
-      "pipeline_depth": 1
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
-      "Output": "Y"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "persistent_providers": {},
-    "preparation": []
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
+    }
   },
   "q6_k_dot": {
-    "source": "module:tilelang.weft.kernels.row_partials",
-    "symbol": "scaled_planes",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 1,
       "K": 4096,
-      "format": "Q6_K"
+      "format": "Q6_K",
+      "activation": "Q8_K"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "unroll": 2,
-      "lmul_eighths": 16,
-      "pipeline_depth": 1,
-      "pointwise_issue_copies": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
@@ -1273,24 +1157,18 @@
     }
   },
   "q6_k_dot_rows": {
-    "source": "module:tilelang.weft.kernels.row_partials",
-    "symbol": "scaled_planes",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 4096,
       "K": 4096,
-      "format": "Q6_K"
+      "format": "Q6_K",
+      "activation": "Q8_K"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "unroll": 2,
-      "lmul_eighths": 16,
-      "pipeline_depth": 1,
-      "pointwise_issue_copies": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
@@ -1301,22 +1179,21 @@
       "Scale": "scale",
       "HalfBits": "f16_bits",
       "Powers": "powers"
-    },
-    "toolchain": {
-      "cflags": [
-        "-fslp-vectorize"
-      ]
     }
   },
   "q8_0_dot": {
-    "symbol": "block32",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 1,
       "K": 4096,
       "format": "Q8_0",
-      "records": 1,
-      "partials": 1
+      "activation": "Q8_0"
     },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
     "arguments": {
       "Weights": "W",
       "Activation": "X",
@@ -1327,66 +1204,46 @@
       "Scale": "scale",
       "HalfBits": "f16_bits",
       "Powers": "powers"
-    },
-    "backend_options": {
-      "lmul_eighths": 8,
-      "pipeline_depth": 1,
-      "unroll": 1,
-      "native_loop_alignment": 0
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "source": "module:tilelang.weft.kernels.subblock_partials"
+    }
   },
   "q8_0_dot_rows": {
-    "source": "module:tilelang.weft.kernels.subblock_partials",
-    "symbol": "block32",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 4096,
       "K": 4096,
       "format": "Q8_0",
-      "records": 1,
-      "partials": 1
+      "activation": "Q8_0"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
       "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
       "Codebook": "codebook",
-      "Scale": "scale"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "persistent_providers": {},
-    "preparation": []
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
+    }
   },
   "tq1_0_dot": {
-    "source": "module:tilelang.weft.kernels.subblock_partials",
-    "symbol": "ternary_lanes",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 1,
-      "K": 4096
+      "K": 4096,
+      "format": "TQ1_0",
+      "activation": "Q8_K"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "pipeline_depth": 1
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
@@ -1400,20 +1257,18 @@
     }
   },
   "tq1_0_dot_rows": {
-    "source": "module:tilelang.weft.kernels.subblock_partials",
-    "symbol": "ternary_lanes",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 4096,
-      "K": 4096
+      "K": 4096,
+      "format": "TQ1_0",
+      "activation": "Q8_K"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "pipeline_depth": 1
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
@@ -1427,77 +1282,66 @@
     }
   },
   "tq2_0_dot": {
-    "symbol": "window_dot",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 1,
       "K": 4096,
       "format": "TQ2_0",
-      "rows_per_program": 1
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Output": "Y",
-      "Codebook": "codebook",
-      "Scale": "scale"
-    },
-    "backend_options": {
-      "lmul_eighths": 16,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
+      "activation": "Q8_K"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "source": "module:tilelang.weft.kernels.subblock_partials"
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
+    }
   },
   "tq2_0_dot_rows": {
-    "symbol": "window_dot",
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "vec_dot",
     "constexprs": {
       "M": 4096,
       "K": 4096,
       "format": "TQ2_0",
-      "rows_per_program": 1
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Output": "Y",
-      "Codebook": "codebook",
-      "Scale": "scale"
-    },
-    "backend_options": {
-      "lmul_eighths": 16,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
-    "grid": [
-      4096
-    ],
-    "num_cpu_threads": 1,
-    "source": "module:tilelang.weft.kernels.subblock_partials"
-  },
-  "iq1_m_dequantize": {
-    "source": "module:tilelang.weft.kernels.codebook",
-    "symbol": "indexed_windows",
-    "constexprs": {
-      "M": 1024,
-      "K": 4096,
-      "format": "IQ1_M"
+      "activation": "Q8_K"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "pipeline_depth": 1,
-      "unroll": 1,
-      "native_loop_alignment": 0
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
+    }
+  },
+  "iq1_m_dequantize": {
+    "source": "module:tilelang.weft.kernels.codebook",
+    "symbol": "iq1_m",
+    "constexprs": {
+      "M": 1024,
+      "K": 4096
     },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
     "arguments": {
       "Weights": "W",
       "Activation": "X",
@@ -1512,7 +1356,7 @@
   },
   "iq1_s_dequantize": {
     "source": "module:tilelang.weft.kernels.codebook",
-    "symbol": "iq1_windows",
+    "symbol": "iq1_s",
     "constexprs": {
       "M": 1024,
       "K": 4096
@@ -1521,12 +1365,6 @@
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "pipeline_depth": 1,
-      "unroll": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
@@ -1541,21 +1379,15 @@
   },
   "iq2_s_dequantize": {
     "source": "module:tilelang.weft.kernels.codebook",
-    "symbol": "indexed_windows",
+    "symbol": "iq2_s",
     "constexprs": {
       "M": 1024,
-      "K": 4096,
-      "format": "IQ2_S"
+      "K": 4096
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 32,
-      "pipeline_depth": 1,
-      "unroll": 1
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
@@ -1570,35 +1402,31 @@
   },
   "iq2_xs_dequantize": {
     "source": "module:tilelang.weft.kernels.codebook",
-    "symbol": "iq2_windows",
+    "symbol": "iq2_indexed",
     "constexprs": {
       "M": 1024,
       "K": 4096,
-      "format": "IQ2_XS",
-      "product_dtype": "int32"
+      "format": "IQ2_XS"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 4,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0,
-      "pointwise_issue_copies": 1,
-      "max_widening_combine_groups": 2
-    },
     "arguments": {
       "Weights": "W",
+      "Activation": "X",
       "Output": "Y",
       "Grid": "grid",
-      "Signs": "signs"
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
     }
   },
   "iq2_xxs_dequantize": {
     "source": "module:tilelang.weft.kernels.codebook",
-    "symbol": "iq2_windows",
+    "symbol": "iq2_indexed",
     "constexprs": {
       "M": 1024,
       "K": 4096,
@@ -1608,12 +1436,6 @@
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "pipeline_depth": 1,
-      "unroll": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
@@ -1628,7 +1450,7 @@
   },
   "iq3_s_dequantize": {
     "source": "module:tilelang.weft.kernels.codebook",
-    "symbol": "iq3_windows",
+    "symbol": "iq3_s",
     "constexprs": {
       "M": 1024,
       "K": 4096
@@ -1637,12 +1459,6 @@
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 16,
-      "pipeline_depth": 1,
-      "unroll": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
@@ -1657,22 +1473,15 @@
   },
   "iq3_xxs_dequantize": {
     "source": "module:tilelang.weft.kernels.codebook",
-    "symbol": "indexed_windows",
+    "symbol": "iq3_xxs",
     "constexprs": {
       "M": 1024,
-      "K": 4096,
-      "format": "IQ3_XXS"
+      "K": 4096
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "pipeline_depth": 1,
-      "unroll": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
@@ -1686,83 +1495,72 @@
     }
   },
   "iq4_nl_dequantize": {
-    "source": "module:tilelang.weft.kernels.codebook",
-    "symbol": "short_records",
+    "source": "module:tilelang.weft.kernels.quantized",
+    "symbol": "dequantize_iq4_nl",
     "constexprs": {
       "M": 1024,
-      "K": 4096,
-      "format": "IQ4_NL",
-      "records": 1
-    },
-    "grid": [
-      1
-    ],
-    "arguments": {
-      "Weights": "W",
-      "Output": "Y",
-      "Codebook": "codebook"
-    },
-    "backend_options": {
-      "lmul_eighths": 32,
-      "native_loop_alignment": 0
-    },
-    "workspaces": [
-      "Scale"
-    ],
-    "num_cpu_threads": 1
-  },
-  "iq4_xs_dequantize": {
-    "source": "module:tilelang.weft.kernels.codebook",
-    "symbol": "metadata_windows",
-    "constexprs": {
-      "M": 1024,
-      "K": 4096,
-      "format": "IQ4_XS"
+      "K": 4096
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 32,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Codebook": "codebook",
-      "Scale": "scale",
       "Output": "Y"
     }
   },
-  "mxfp4_dequantize": {
+  "iq4_xs_dequantize": {
     "source": "module:tilelang.weft.kernels.codebook",
-    "symbol": "short_records",
+    "symbol": "iq4_xs",
     "constexprs": {
       "M": 1024,
-      "K": 4096,
-      "format": "MXFP4",
-      "records": 1
+      "K": 4096
     },
     "grid": [
       1
     ],
+    "num_cpu_threads": 1,
     "arguments": {
       "Weights": "W",
+      "Activation": "X",
       "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
       "Codebook": "codebook",
-      "Scale": "scale"
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
+    }
+  },
+  "mxfp4_dequantize": {
+    "source": "module:tilelang.weft.kernels.codebook",
+    "symbol": "fp4",
+    "constexprs": {
+      "M": 1024,
+      "K": 4096,
+      "format": "MXFP4"
     },
-    "backend_options": {
-      "lmul_eighths": 8,
-      "pipeline_depth": 1
-    },
-    "num_cpu_threads": 1
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
+    }
   },
   "nvfp4_dequantize": {
     "source": "module:tilelang.weft.kernels.codebook",
-    "symbol": "metadata_windows",
+    "symbol": "fp4",
     "constexprs": {
       "M": 1024,
       "K": 4096,
@@ -1772,22 +1570,21 @@
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 32,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
       "Codebook": "codebook",
       "Scale": "scale",
-      "Output": "Y"
+      "HalfBits": "f16_bits",
+      "Powers": "powers"
     }
   },
   "q1_0_dequantize": {
     "source": "module:tilelang.weft.kernels.quantized",
-    "symbol": "field_windows",
+    "symbol": "dequantize",
     "constexprs": {
       "M": 1024,
       "K": 4096,
@@ -1797,12 +1594,6 @@
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 32,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Output": "Y"
@@ -1810,7 +1601,7 @@
   },
   "q2_k_dequantize": {
     "source": "module:tilelang.weft.kernels.quantized",
-    "symbol": "field_windows",
+    "symbol": "dequantize",
     "constexprs": {
       "M": 1024,
       "K": 4096,
@@ -1820,12 +1611,6 @@
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 16,
-      "pipeline_depth": 1,
-      "unroll": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Output": "Y"
@@ -1833,7 +1618,7 @@
   },
   "q3_k_dequantize": {
     "source": "module:tilelang.weft.kernels.quantized",
-    "symbol": "field_windows",
+    "symbol": "dequantize",
     "constexprs": {
       "M": 1024,
       "K": 4096,
@@ -1843,12 +1628,6 @@
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "pipeline_depth": 1,
-      "unroll": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Output": "Y"
@@ -1856,7 +1635,7 @@
   },
   "q4_0_dequantize": {
     "source": "module:tilelang.weft.kernels.quantized",
-    "symbol": "field_windows",
+    "symbol": "dequantize",
     "constexprs": {
       "M": 1024,
       "K": 4096,
@@ -1866,12 +1645,6 @@
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 32,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Output": "Y"
@@ -1879,23 +1652,16 @@
   },
   "q4_1_dequantize": {
     "source": "module:tilelang.weft.kernels.quantized",
-    "symbol": "field_windows",
+    "symbol": "dequantize",
     "constexprs": {
       "M": 1024,
       "K": 4096,
-      "format": "Q4_1",
-      "chunk": 16
+      "format": "Q4_1"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 2,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Output": "Y"
@@ -1903,7 +1669,7 @@
   },
   "q4_k_dequantize": {
     "source": "module:tilelang.weft.kernels.quantized",
-    "symbol": "field_windows",
+    "symbol": "dequantize",
     "constexprs": {
       "M": 1024,
       "K": 4096,
@@ -1913,62 +1679,40 @@
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "pipeline_depth": 1,
-      "unroll": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Output": "Y"
     }
   },
   "q5_0_dequantize": {
-    "symbol": "field_windows",
+    "source": "module:tilelang.weft.kernels.quantized",
+    "symbol": "dequantize",
     "constexprs": {
       "M": 1024,
       "K": 4096,
-      "format": "Q5_0",
-      "chunk": 32
+      "format": "Q5_0"
     },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
     "arguments": {
       "Weights": "W",
       "Output": "Y"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 32,
-      "native_loop_alignment": 32,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "pointwise_issue_copies": 1,
-      "max_widening_combine_groups": 2
-    },
-    "source": "module:tilelang.weft.kernels.quantized"
+    }
   },
   "q5_1_dequantize": {
     "source": "module:tilelang.weft.kernels.quantized",
-    "symbol": "field_windows",
+    "symbol": "dequantize",
     "constexprs": {
       "M": 1024,
       "K": 4096,
-      "format": "Q5_1",
-      "chunk": 16
+      "format": "Q5_1"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 2,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Output": "Y"
@@ -1976,7 +1720,7 @@
   },
   "q5_k_dequantize": {
     "source": "module:tilelang.weft.kernels.quantized",
-    "symbol": "field_windows",
+    "symbol": "dequantize",
     "constexprs": {
       "M": 1024,
       "K": 4096,
@@ -1986,12 +1730,6 @@
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "pipeline_depth": 1,
-      "unroll": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Output": "Y"
@@ -1999,7 +1737,7 @@
   },
   "q6_k_dequantize": {
     "source": "module:tilelang.weft.kernels.quantized",
-    "symbol": "field_windows",
+    "symbol": "dequantize",
     "constexprs": {
       "M": 1024,
       "K": 4096,
@@ -2009,12 +1747,6 @@
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 16,
-      "pipeline_depth": 1,
-      "unroll": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Output": "Y"
@@ -2026,14 +1758,28 @@
     "constexprs": {
       "M": 1024,
       "K": 4096,
-      "rows": 1,
       "format": "Q8_0"
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {},
+    "arguments": {
+      "Weights": "W",
+      "Output": "Y"
+    }
+  },
+  "tq1_0_dequantize": {
+    "source": "module:tilelang.weft.kernels.codebook",
+    "symbol": "tq1_0",
+    "constexprs": {
+      "M": 1024,
+      "K": 4096
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
     "arguments": {
       "Weights": "W",
       "Activation": "X",
@@ -2046,32 +1792,9 @@
       "Powers": "powers"
     }
   },
-  "tq1_0_dequantize": {
-    "source": "module:tilelang.weft.kernels.codebook",
-    "symbol": "ternary_planes",
-    "constexprs": {
-      "M": 1024,
-      "K": 4096
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 32,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
-    "arguments": {
-      "Weights": "W",
-      "Output": "Y",
-      "Powers": "powers"
-    }
-  },
   "tq2_0_dequantize": {
     "source": "module:tilelang.weft.kernels.quantized",
-    "symbol": "field_windows",
+    "symbol": "dequantize",
     "constexprs": {
       "M": 1024,
       "K": 4096,
@@ -2081,12 +1804,6 @@
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 32,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Output": "Y"
@@ -2094,26 +1811,16 @@
   },
   "f16_projection_decode": {
     "source": "module:tilelang.weft.kernels.projection",
-    "symbol": "staged_f16_projection",
+    "symbol": "f16_projection",
     "constexprs": {
       "M": 1,
       "N": 4096,
-      "K": 4096,
-      "staged_columns": 32,
-      "batch_rows": 16,
-      "rows": 4,
-      "columns": 2
+      "K": 4096
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
@@ -2123,78 +1830,32 @@
   },
   "f16_projection_prefill": {
     "source": "module:tilelang.weft.kernels.projection",
-    "symbol": "staged_f16_projection",
+    "symbol": "f16_projection",
     "constexprs": {
       "M": 128,
       "N": 4096,
-      "K": 4096,
-      "staged_columns": 32,
-      "batch_rows": 16,
-      "rows": 4,
-      "columns": 2
+      "K": 4096
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
-      "Output": "Y",
-      "Half": "Xh"
+      "Half": "Xh",
+      "Output": "Y"
     }
   },
   "iq1_m_projection_decode": {
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
+    "source": "module:tilelang.weft.kernels.packed",
     "symbol": "projection",
     "constexprs": {
       "M": 1,
       "N": 4096,
       "K": 4096,
       "format": "IQ1_M",
-      "extreme_policy": "extrema",
-      "groups_per_step": 16
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 64,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Grid": "grid",
-      "Signs": "signs",
-      "HalfBits": "f16_bits"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "preparation": []
-  },
-  "iq1_m_projection_prefill": {
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
-    "symbol": "staged_projection",
-    "constexprs": {
-      "M": 128,
-      "N": 4096,
-      "K": 4096,
-      "format": "IQ1_M",
-      "batch_rows": 16,
-      "staged_columns": 16,
-      "groups_per_step": 16,
+      "activation": "Q8_K",
       "extreme_policy": "extrema",
       "inverse_policy": "reciprocal"
     },
@@ -2202,1551 +1863,6 @@
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 64,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Grid": "grid",
-      "Signs": "signs"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "preparation": []
-  },
-  "iq1_s_projection_decode": {
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
-    "symbol": "projection",
-    "constexprs": {
-      "M": 1,
-      "N": 4096,
-      "K": 4096,
-      "format": "IQ1_S",
-      "groups_per_step": 8,
-      "extreme_policy": "extrema"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 64,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Grid": "grid",
-      "Signs": "signs",
-      "HalfBits": "f16_bits"
-    }
-  },
-  "iq1_s_projection_prefill": {
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
-    "symbol": "staged_projection",
-    "constexprs": {
-      "M": 128,
-      "N": 4096,
-      "K": 4096,
-      "format": "IQ1_S",
-      "batch_rows": 16,
-      "staged_columns": 16,
-      "groups_per_step": 8,
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "pipeline_depth": 1
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Grid": "grid",
-      "Signs": "signs"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "preparation": []
-  },
-  "iq2_s_projection_decode": {
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
-    "symbol": "entry_projection",
-    "constexprs": {
-      "M": 1,
-      "N": 4096,
-      "K": 4096,
-      "format": "IQ2_S",
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 32,
-      "unroll": 1,
-      "pipeline_depth": 1
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Grid": "grid",
-      "Signs": "signs"
-    }
-  },
-  "iq2_s_projection_prefill": {
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
-    "symbol": "staged_projection",
-    "constexprs": {
-      "M": 128,
-      "N": 4096,
-      "K": 4096,
-      "format": "IQ2_S",
-      "batch_rows": 16,
-      "staged_columns": 16,
-      "groups_per_step": 8,
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 16,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "pointwise_issue_copies": 1
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Grid": "grid",
-      "Signs": "signs"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "preparation": []
-  },
-  "iq2_xs_projection_decode": {
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
-    "symbol": "projection",
-    "constexprs": {
-      "M": 1,
-      "N": 4096,
-      "K": 4096,
-      "format": "IQ2_XS",
-      "groups_per_step": 16,
-      "numerical_form": "grouped",
-      "extreme_policy": "extrema"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 32,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Grid": "grid",
-      "Signs": "signs"
-    }
-  },
-  "iq2_xs_projection_prefill": {
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
-    "symbol": "staged_projection",
-    "constexprs": {
-      "M": 128,
-      "N": 4096,
-      "K": 4096,
-      "format": "IQ2_XS",
-      "batch_rows": 16,
-      "staged_columns": 16,
-      "groups_per_step": 8,
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 32,
-      "unroll": 1,
-      "pipeline_depth": 1
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Grid": "grid",
-      "Signs": "signs"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "preparation": []
-  },
-  "iq2_xxs_projection_decode": {
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
-    "symbol": "projection",
-    "constexprs": {
-      "M": 1,
-      "N": 4096,
-      "K": 4096,
-      "format": "IQ2_XXS",
-      "extreme_policy": "extrema",
-      "groups_per_step": 8
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 64,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "pointwise_issue_copies": 1
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Grid": "grid",
-      "Signs": "signs",
-      "HalfBits": "f16_bits"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "preparation": []
-  },
-  "iq2_xxs_projection_prefill": {
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
-    "symbol": "staged_projection",
-    "constexprs": {
-      "M": 128,
-      "N": 4096,
-      "K": 4096,
-      "format": "IQ2_XXS",
-      "batch_rows": 16,
-      "staged_columns": 16,
-      "groups_per_step": 8,
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 64,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "pointwise_issue_copies": 1
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Grid": "grid",
-      "Signs": "signs"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "preparation": []
-  },
-  "iq3_s_projection_decode": {
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
-    "symbol": "entry_projection",
-    "constexprs": {
-      "M": 1,
-      "N": 4096,
-      "K": 4096,
-      "format": "IQ3_S",
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 32,
-      "pipeline_depth": 1
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Grid": "grid",
-      "Signs": "signs",
-      "HalfBits": "f16_bits"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "preparation": []
-  },
-  "iq3_s_projection_prefill": {
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
-    "symbol": "staged_projection",
-    "constexprs": {
-      "M": 128,
-      "N": 4096,
-      "K": 4096,
-      "format": "IQ3_S",
-      "batch_rows": 16,
-      "staged_columns": 16,
-      "groups_per_step": 8,
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 32,
-      "pipeline_depth": 1
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Grid": "grid",
-      "Signs": "signs"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "preparation": []
-  },
-  "iq3_xxs_projection_decode": {
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
-    "symbol": "entry_projection",
-    "constexprs": {
-      "M": 1,
-      "N": 4096,
-      "K": 4096,
-      "format": "IQ3_XXS",
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 64,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Grid": "grid",
-      "Signs": "signs",
-      "HalfBits": "f16_bits"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "preparation": []
-  },
-  "iq3_xxs_projection_prefill": {
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
-    "symbol": "staged_projection",
-    "constexprs": {
-      "M": 128,
-      "N": 4096,
-      "K": 4096,
-      "format": "IQ3_XXS",
-      "batch_rows": 16,
-      "staged_columns": 16,
-      "groups_per_step": 8,
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 64,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Grid": "grid",
-      "Signs": "signs"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "preparation": []
-  },
-  "iq4_nl_projection_decode": {
-    "source": "module:tilelang.weft.kernels.subblock_partials",
-    "symbol": "projection",
-    "constexprs": {
-      "M": 1,
-      "N": 4096,
-      "K": 4096,
-      "format": "IQ4_NL",
-      "records": 1,
-      "partials": 1,
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 2,
-      "pipeline_depth": 1
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Codebook": "codebook",
-      "Scale": "scale",
-      "Powers": "powers"
-    }
-  },
-  "iq4_nl_projection_prefill": {
-    "source": "module:tilelang.weft.kernels.short_projection",
-    "symbol": "staged_projection",
-    "constexprs": {
-      "M": 128,
-      "N": 4096,
-      "K": 4096,
-      "format": "IQ4_NL",
-      "batch_rows": 16,
-      "staged_columns": 32,
-      "rows": 2,
-      "columns": 4,
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Codebook": "codebook",
-      "Scale": "scale"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "preparation": []
-  },
-  "iq4_xs_projection_decode": {
-    "source": "module:tilelang.weft.kernels.indexed_lanes",
-    "symbol": "entry_projection",
-    "constexprs": {
-      "M": 1,
-      "N": 4096,
-      "K": 4096,
-      "format": "IQ4_XS",
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 32,
-      "pipeline_depth": 1
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Grid": "codebook",
-      "Signs": "signs",
-      "HalfBits": "f16_bits"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "preparation": []
-  },
-  "iq4_xs_projection_prefill": {
-    "source": "module:tilelang.weft.kernels.subblock_projection",
-    "symbol": "projection",
-    "constexprs": {
-      "M": 128,
-      "N": 4096,
-      "K": 4096,
-      "format": "IQ4_XS",
-      "batch_rows": 16,
-      "staged_columns": 32,
-      "rows": 2,
-      "columns": 4,
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 1,
-      "pipeline_depth": 1
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Codebook": "codebook",
-      "Scale": "scale"
-    }
-  },
-  "mxfp4_projection_decode": {
-    "source": "module:tilelang.weft.kernels.subblock_partials",
-    "symbol": "projection",
-    "constexprs": {
-      "M": 1,
-      "N": 4096,
-      "K": 4096,
-      "format": "MXFP4",
-      "extreme_policy": "extrema",
-      "records": 1,
-      "partials": 1,
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "native_loop_alignment": 0,
-      "unroll": 1,
-      "pipeline_depth": 1
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Codebook": "codebook",
-      "Scale": "scale",
-      "Powers": "powers"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "preparation": []
-  },
-  "mxfp4_projection_prefill": {
-    "source": "module:tilelang.weft.kernels.short_projection",
-    "symbol": "staged_projection",
-    "constexprs": {
-      "M": 128,
-      "N": 4096,
-      "K": 4096,
-      "format": "MXFP4",
-      "batch_rows": 16,
-      "staged_columns": 32,
-      "rows": 2,
-      "columns": 4,
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Codebook": "codebook",
-      "Scale": "scale"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "preparation": []
-  },
-  "nvfp4_projection_decode": {
-    "source": "module:tilelang.weft.kernels.subblock_partials",
-    "symbol": "window_projection",
-    "constexprs": {
-      "M": 1,
-      "N": 4096,
-      "K": 4096,
-      "format": "NVFP4",
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 16,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Output": "Y",
-      "Codebook": "codebook",
-      "Scale": "scale",
-      "Quantized": "Xq"
-    }
-  },
-  "nvfp4_projection_prefill": {
-    "source": "module:tilelang.weft.kernels.subblock_projection",
-    "symbol": "projection",
-    "constexprs": {
-      "M": 128,
-      "N": 4096,
-      "K": 4096,
-      "format": "NVFP4",
-      "columns": 4,
-      "rows": 2,
-      "batch_rows": 16,
-      "staged_columns": 32
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "scalar_load_prime": 0,
-      "partial_combine_policy": "independent-multilevel",
-      "record_axis_policy": "within-record"
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Codebook": "codebook",
-      "Scale": "scale"
-    }
-  },
-  "q1_0_projection_decode": {
-    "source": "module:tilelang.weft.kernels.subblock_partials",
-    "symbol": "window_projection",
-    "constexprs": {
-      "M": 1,
-      "N": 4096,
-      "K": 4096,
-      "format": "Q1_0",
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 4,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Output": "Y",
-      "Codebook": "codebook",
-      "Scale": "scale",
-      "Quantized": "Xq"
-    }
-  },
-  "q1_0_projection_prefill": {
-    "source": "module:tilelang.weft.kernels.subblock_projection",
-    "symbol": "projection",
-    "constexprs": {
-      "M": 128,
-      "N": 4096,
-      "K": 4096,
-      "format": "Q1_0",
-      "columns": 4,
-      "rows": 2,
-      "batch_rows": 16,
-      "staged_columns": 32
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "scalar_load_prime": 0,
-      "partial_combine_policy": "independent-multilevel",
-      "record_axis_policy": "within-record"
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Codebook": "codebook",
-      "Scale": "scale"
-    }
-  },
-  "q2_k_projection_decode": {
-    "source": "module:tilelang.weft.kernels.row_partials",
-    "symbol": "scale_projection",
-    "constexprs": {
-      "M": 1,
-      "N": 4096,
-      "K": 4096,
-      "format": "Q2_K",
-      "organization": "groups",
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 8,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y"
-    }
-  },
-  "q2_k_projection_prefill": {
-    "source": "module:tilelang.weft.kernels.panel_projection",
-    "symbol": "projection",
-    "constexprs": {
-      "M": 128,
-      "N": 4096,
-      "K": 4096,
-      "format": "Q2_K",
-      "rows": 4,
-      "columns": 4,
-      "engine": "matrix",
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal",
-      "panel_dtype": "int8",
-      "unroll_decode": true
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "matrix_extension": "spacemit-ime1"
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Codebook": "codebook"
-    },
-    "workspaces": [
-      "Panel",
-      "PackedActivation",
-      "ActivationSums"
-    ]
-  },
-  "q3_k_projection_decode": {
-    "source": "module:tilelang.weft.kernels.row_partials",
-    "symbol": "scaled_projection",
-    "constexprs": {
-      "M": 1,
-      "N": 4096,
-      "K": 4096,
-      "format": "Q3_K",
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal",
-      "organization": "planes"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 16,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "persistent_providers": {},
-    "preparation": []
-  },
-  "q3_k_projection_prefill": {
-    "source": "module:tilelang.weft.kernels.row_partials",
-    "symbol": "scaled_projection",
-    "constexprs": {
-      "M": 128,
-      "N": 4096,
-      "K": 4096,
-      "format": "Q3_K",
-      "extreme_policy": "extrema",
-      "organization": "planes",
-      "lanes": 32,
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 16,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "preparation": []
-  },
-  "q4_0_projection_decode": {
-    "source": "module:tilelang.weft.kernels.subblock_partials",
-    "symbol": "projection",
-    "constexprs": {
-      "M": 1,
-      "N": 4096,
-      "K": 4096,
-      "format": "Q4_0",
-      "extreme_policy": "extrema",
-      "records": 1,
-      "partials": 1,
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "pipeline_depth": 1,
-      "unroll": 1,
-      "native_loop_alignment": 0
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Codebook": "codebook",
-      "Scale": "scale",
-      "Powers": "powers"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "preparation": []
-  },
-  "q4_0_projection_prefill": {
-    "source": "module:tilelang.weft.kernels.short_projection",
-    "symbol": "staged_projection",
-    "constexprs": {
-      "M": 128,
-      "N": 4096,
-      "K": 4096,
-      "format": "Q4_0",
-      "batch_rows": 16,
-      "staged_columns": 32,
-      "rows": 4,
-      "columns": 2,
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 1,
-      "pipeline_depth": 2,
-      "scalar_load_prime": 0,
-      "partial_combine_policy": "independent-multilevel",
-      "record_axis_policy": "within-record",
-      "native_loop_alignment": 32
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Codebook": "codebook",
-      "Scale": "scale"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "preparation": []
-  },
-  "q4_1_projection_decode": {
-    "source": "module:tilelang.weft.kernels.subblock_partials",
-    "symbol": "projection",
-    "constexprs": {
-      "M": 1,
-      "N": 4096,
-      "K": 4096,
-      "format": "Q4_1",
-      "extreme_policy": "extrema",
-      "records": 1,
-      "partials": 1,
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "native_loop_alignment": 0,
-      "unroll": 1,
-      "pipeline_depth": 1
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Codebook": "codebook",
-      "Scale": "scale",
-      "Powers": "powers"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "preparation": []
-  },
-  "q4_1_projection_prefill": {
-    "source": "module:tilelang.weft.kernels.short_projection",
-    "symbol": "staged_projection",
-    "constexprs": {
-      "M": 128,
-      "N": 4096,
-      "K": 4096,
-      "format": "Q4_1",
-      "batch_rows": 16,
-      "staged_columns": 32,
-      "rows": 2,
-      "columns": 4,
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "scalar_load_prime": 0,
-      "partial_combine_policy": "independent-multilevel",
-      "record_axis_policy": "within-record"
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Codebook": "codebook",
-      "Scale": "scale"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "persistent_providers": {},
-    "preparation": []
-  },
-  "q5_0_projection_decode": {
-    "source": "module:tilelang.weft.kernels.subblock_partials",
-    "symbol": "projection",
-    "constexprs": {
-      "M": 1,
-      "N": 4096,
-      "K": 4096,
-      "format": "Q5_0",
-      "extreme_policy": "extrema",
-      "records": 1,
-      "partials": 1,
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 1,
-      "pipeline_depth": 2,
-      "scalar_load_prime": 0,
-      "partial_combine_policy": "independent-multilevel",
-      "record_axis_policy": "within-record"
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Codebook": "codebook",
-      "Scale": "scale",
-      "Powers": "powers"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "preparation": []
-  },
-  "q5_0_projection_prefill": {
-    "source": "module:tilelang.weft.kernels.short_projection",
-    "symbol": "staged_projection",
-    "constexprs": {
-      "M": 128,
-      "N": 4096,
-      "K": 4096,
-      "format": "Q5_0",
-      "batch_rows": 4,
-      "staged_columns": 32,
-      "rows": 4,
-      "columns": 2,
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "scalar_load_prime": 0,
-      "partial_combine_policy": "independent-multilevel",
-      "record_axis_policy": "within-record"
-    },
-    "toolchain": {
-      "cflags": [
-        "-fno-slp-vectorize"
-      ]
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Codebook": "codebook",
-      "Scale": "scale"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "preparation": []
-  },
-  "q5_1_projection_decode": {
-    "source": "module:tilelang.weft.kernels.short_projection",
-    "symbol": "staged_projection",
-    "constexprs": {
-      "M": 1,
-      "N": 4096,
-      "K": 4096,
-      "format": "Q5_1",
-      "batch_rows": 1,
-      "staged_columns": 32,
-      "rows": 1,
-      "columns": 2,
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "scalar_load_prime": 0,
-      "partial_combine_policy": "independent-multilevel",
-      "record_axis_policy": "within-record"
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Codebook": "codebook",
-      "Scale": "scale"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "persistent_providers": {},
-    "preparation": []
-  },
-  "q5_1_projection_prefill": {
-    "source": "module:tilelang.weft.kernels.short_projection",
-    "symbol": "staged_projection",
-    "constexprs": {
-      "M": 128,
-      "N": 4096,
-      "K": 4096,
-      "format": "Q5_1",
-      "batch_rows": 16,
-      "staged_columns": 32,
-      "rows": 4,
-      "columns": 2,
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "scalar_load_prime": 0,
-      "partial_combine_policy": "independent-multilevel",
-      "record_axis_policy": "within-record",
-      "native_loop_alignment": 32
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Codebook": "codebook",
-      "Scale": "scale"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "preparation": []
-  },
-  "q5_k_projection_decode": {
-    "source": "module:tilelang.weft.kernels.row_partials",
-    "symbol": "scale_projection",
-    "constexprs": {
-      "M": 1,
-      "N": 4096,
-      "K": 4096,
-      "format": "Q5_K",
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 8,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y"
-    }
-  },
-  "q5_k_projection_prefill": {
-    "source": "module:tilelang.weft.kernels.panel_projection",
-    "symbol": "staged_affine",
-    "constexprs": {
-      "M": 128,
-      "N": 4096,
-      "K": 4096,
-      "format": "Q5_K",
-      "staged_columns": 32,
-      "block_k": 4096,
-      "batch_rows": 16,
-      "columns": 4,
-      "rows": 2,
-      "partials": 1
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y"
-    }
-  },
-  "q6_k_projection_decode": {
-    "source": "module:tilelang.weft.kernels.row_partials",
-    "symbol": "scaled_projection",
-    "constexprs": {
-      "M": 1,
-      "N": 4096,
-      "K": 4096,
-      "format": "Q6_K",
-      "extreme_policy": "extrema",
-      "organization": "planes",
-      "lanes": 32,
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "unroll": 2,
-      "lmul_eighths": 16,
-      "pipeline_depth": 1,
-      "pointwise_issue_copies": 1,
-      "native_loop_alignment": 0
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "preparation": []
-  },
-  "q6_k_projection_prefill": {
-    "source": "module:tilelang.weft.kernels.row_partials",
-    "symbol": "staged_projection",
-    "constexprs": {
-      "M": 128,
-      "N": 4096,
-      "K": 4096,
-      "format": "Q6_K",
-      "batch_rows": 16,
-      "staged_columns": 64,
-      "rows": 4,
-      "columns": 2,
-      "organization": "planes",
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 32,
-      "unroll": 4,
-      "pipeline_depth": 1,
-      "scalar_load_prime": 0
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "persistent_providers": {},
-    "preparation": []
-  },
-  "q8_0_projection_decode": {
-    "source": "module:tilelang.weft.kernels.subblock_partials",
-    "symbol": "projection",
-    "constexprs": {
-      "M": 1,
-      "N": 4096,
-      "K": 4096,
-      "format": "Q8_0",
-      "extreme_policy": "extrema",
-      "records": 1,
-      "partials": 1,
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "pipeline_depth": 1,
-      "unroll": 1,
-      "native_loop_alignment": 0
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Codebook": "codebook",
-      "Scale": "scale",
-      "Powers": "powers"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "preparation": []
-  },
-  "q8_0_projection_prefill": {
-    "source": "module:tilelang.weft.kernels.short_projection",
-    "symbol": "staged_projection",
-    "constexprs": {
-      "M": 128,
-      "N": 4096,
-      "K": 4096,
-      "format": "Q8_0",
-      "batch_rows": 16,
-      "staged_columns": 32,
-      "rows": 4,
-      "columns": 2,
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 1,
-      "pipeline_depth": 2,
-      "native_loop_alignment": 0
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Codebook": "codebook",
-      "Scale": "scale"
-    },
-    "workspaces": [],
-    "persistent_inputs": [],
-    "preparation": []
-  },
-  "tq1_0_projection_decode": {
-    "source": "module:tilelang.weft.kernels.subblock_partials",
-    "symbol": "ternary_window_projection",
-    "constexprs": {
-      "M": 1,
-      "N": 4096,
-      "K": 4096,
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 16,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "pointwise_issue_copies": 1
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Powers": "powers"
-    }
-  },
-  "tq1_0_projection_prefill": {
-    "source": "module:tilelang.weft.kernels.panel_projection",
-    "symbol": "projection",
-    "constexprs": {
-      "M": 128,
-      "N": 4096,
-      "K": 4096,
-      "format": "TQ1_0",
-      "rows": 4,
-      "columns": 16
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 16,
-      "unroll": 1,
-      "pipeline_depth": 1
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Quantized": "Xq",
-      "Output": "Y",
-      "Codebook": "codebook"
-    },
-    "workspaces": [
-      "Panel",
-      "PackedActivation",
-      "ActivationSums"
-    ],
-    "persistent_inputs": []
-  },
-  "tq2_0_projection_decode": {
-    "source": "module:tilelang.weft.kernels.subblock_partials",
-    "symbol": "window_projection",
-    "constexprs": {
-      "M": 1,
-      "N": 4096,
-      "K": 4096,
-      "format": "TQ2_0",
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 16,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Output": "Y",
-      "Codebook": "codebook",
-      "Scale": "scale",
-      "Quantized": "Xq"
-    }
-  },
-  "tq2_0_projection_prefill": {
-    "source": "module:tilelang.weft.kernels.subblock_projection",
-    "symbol": "projection",
-    "constexprs": {
-      "M": 128,
-      "N": 4096,
-      "K": 4096,
-      "format": "TQ2_0",
-      "rows": 4,
-      "columns": 2,
-      "batch_rows": 16,
-      "staged_columns": 32,
-      "extreme_policy": "extrema",
-      "inverse_policy": "reciprocal"
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 1,
-      "pipeline_depth": 1
-    },
-    "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Output": "Y",
-      "Codebook": "codebook",
-      "Scale": "scale",
-      "Quantized": "Xq"
-    }
-  },
-  "affine": {
-    "source": "module:tilelang.weft.kernels.activation",
-    "symbol": "affine",
-    "constexprs": {
-      "N": 4096,
-      "block": 4096,
-      "cpu_num_threads": 1
-    },
-    "grid": [
-      1
-    ],
-    "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 64
-    },
     "arguments": {
       "Weights": "W",
       "Activation": "X",
@@ -3756,7 +1872,1331 @@
       "Codebook": "codebook",
       "Scale": "scale",
       "HalfBits": "f16_bits",
-      "Powers": "powers"
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "iq1_m_projection_prefill": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 128,
+      "N": 4096,
+      "K": 4096,
+      "format": "IQ1_M",
+      "activation": "Q8_K",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "iq1_s_projection_decode": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 1,
+      "N": 4096,
+      "K": 4096,
+      "format": "IQ1_S",
+      "activation": "Q8_K",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "iq1_s_projection_prefill": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 128,
+      "N": 4096,
+      "K": 4096,
+      "format": "IQ1_S",
+      "activation": "Q8_K",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "iq2_s_projection_decode": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 1,
+      "N": 4096,
+      "K": 4096,
+      "format": "IQ2_S",
+      "activation": "Q8_K",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "iq2_s_projection_prefill": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 128,
+      "N": 4096,
+      "K": 4096,
+      "format": "IQ2_S",
+      "activation": "Q8_K",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "iq2_xs_projection_decode": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 1,
+      "N": 4096,
+      "K": 4096,
+      "format": "IQ2_XS",
+      "activation": "Q8_K",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "iq2_xs_projection_prefill": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 128,
+      "N": 4096,
+      "K": 4096,
+      "format": "IQ2_XS",
+      "activation": "Q8_K",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "iq2_xxs_projection_decode": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 1,
+      "N": 4096,
+      "K": 4096,
+      "format": "IQ2_XXS",
+      "activation": "Q8_K",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "iq2_xxs_projection_prefill": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 128,
+      "N": 4096,
+      "K": 4096,
+      "format": "IQ2_XXS",
+      "activation": "Q8_K",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "iq3_s_projection_decode": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 1,
+      "N": 4096,
+      "K": 4096,
+      "format": "IQ3_S",
+      "activation": "Q8_K",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "iq3_s_projection_prefill": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 128,
+      "N": 4096,
+      "K": 4096,
+      "format": "IQ3_S",
+      "activation": "Q8_K",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "iq3_xxs_projection_decode": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 1,
+      "N": 4096,
+      "K": 4096,
+      "format": "IQ3_XXS",
+      "activation": "Q8_K",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "iq3_xxs_projection_prefill": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 128,
+      "N": 4096,
+      "K": 4096,
+      "format": "IQ3_XXS",
+      "activation": "Q8_K",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "iq4_nl_projection_decode": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 1,
+      "N": 4096,
+      "K": 4096,
+      "format": "IQ4_NL",
+      "activation": "Q8_0",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "iq4_nl_projection_prefill": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 128,
+      "N": 4096,
+      "K": 4096,
+      "format": "IQ4_NL",
+      "activation": "Q8_0",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "iq4_xs_projection_decode": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 1,
+      "N": 4096,
+      "K": 4096,
+      "format": "IQ4_XS",
+      "activation": "Q8_K",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "iq4_xs_projection_prefill": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 128,
+      "N": 4096,
+      "K": 4096,
+      "format": "IQ4_XS",
+      "activation": "Q8_K",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "mxfp4_projection_decode": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 1,
+      "N": 4096,
+      "K": 4096,
+      "format": "MXFP4",
+      "activation": "Q8_0",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "mxfp4_projection_prefill": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 128,
+      "N": 4096,
+      "K": 4096,
+      "format": "MXFP4",
+      "activation": "Q8_0",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "nvfp4_projection_decode": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 1,
+      "N": 4096,
+      "K": 4096,
+      "format": "NVFP4",
+      "activation": "Q8_0",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "nvfp4_projection_prefill": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 128,
+      "N": 4096,
+      "K": 4096,
+      "format": "NVFP4",
+      "activation": "Q8_0",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "q1_0_projection_decode": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 1,
+      "N": 4096,
+      "K": 4096,
+      "format": "Q1_0",
+      "activation": "Q8_0",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "q1_0_projection_prefill": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 128,
+      "N": 4096,
+      "K": 4096,
+      "format": "Q1_0",
+      "activation": "Q8_0",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "q2_k_projection_decode": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 1,
+      "N": 4096,
+      "K": 4096,
+      "format": "Q2_K",
+      "activation": "Q8_K",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "q2_k_projection_prefill": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 128,
+      "N": 4096,
+      "K": 4096,
+      "format": "Q2_K",
+      "activation": "Q8_K",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "q3_k_projection_decode": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 1,
+      "N": 4096,
+      "K": 4096,
+      "format": "Q3_K",
+      "activation": "Q8_K",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "q3_k_projection_prefill": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 128,
+      "N": 4096,
+      "K": 4096,
+      "format": "Q3_K",
+      "activation": "Q8_K",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "q4_0_projection_decode": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 1,
+      "N": 4096,
+      "K": 4096,
+      "format": "Q4_0",
+      "activation": "Q8_0",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "q4_0_projection_prefill": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 128,
+      "N": 4096,
+      "K": 4096,
+      "format": "Q4_0",
+      "activation": "Q8_0",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "q4_1_projection_decode": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 1,
+      "N": 4096,
+      "K": 4096,
+      "format": "Q4_1",
+      "activation": "Q8_1",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "q4_1_projection_prefill": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 128,
+      "N": 4096,
+      "K": 4096,
+      "format": "Q4_1",
+      "activation": "Q8_1",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "q5_0_projection_decode": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 1,
+      "N": 4096,
+      "K": 4096,
+      "format": "Q5_0",
+      "activation": "Q8_0",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "q5_0_projection_prefill": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 128,
+      "N": 4096,
+      "K": 4096,
+      "format": "Q5_0",
+      "activation": "Q8_0",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "q5_1_projection_decode": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 1,
+      "N": 4096,
+      "K": 4096,
+      "format": "Q5_1",
+      "activation": "Q8_1",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "q5_1_projection_prefill": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 128,
+      "N": 4096,
+      "K": 4096,
+      "format": "Q5_1",
+      "activation": "Q8_1",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "q5_k_projection_decode": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 1,
+      "N": 4096,
+      "K": 4096,
+      "format": "Q5_K",
+      "activation": "Q8_K",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "q5_k_projection_prefill": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 128,
+      "N": 4096,
+      "K": 4096,
+      "format": "Q5_K",
+      "activation": "Q8_K",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "q6_k_projection_decode": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 1,
+      "N": 4096,
+      "K": 4096,
+      "format": "Q6_K",
+      "activation": "Q8_K",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "q6_k_projection_prefill": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 128,
+      "N": 4096,
+      "K": 4096,
+      "format": "Q6_K",
+      "activation": "Q8_K",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "q8_0_projection_decode": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 1,
+      "N": 4096,
+      "K": 4096,
+      "format": "Q8_0",
+      "activation": "Q8_0",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "q8_0_projection_prefill": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 128,
+      "N": 4096,
+      "K": 4096,
+      "format": "Q8_0",
+      "activation": "Q8_0",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "tq1_0_projection_decode": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 1,
+      "N": 4096,
+      "K": 4096,
+      "format": "TQ1_0",
+      "activation": "Q8_K",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "tq1_0_projection_prefill": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 128,
+      "N": 4096,
+      "K": 4096,
+      "format": "TQ1_0",
+      "activation": "Q8_K",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "tq2_0_projection_decode": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 1,
+      "N": 4096,
+      "K": 4096,
+      "format": "TQ2_0",
+      "activation": "Q8_K",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "tq2_0_projection_prefill": {
+    "source": "module:tilelang.weft.kernels.packed",
+    "symbol": "projection",
+    "constexprs": {
+      "M": 128,
+      "N": 4096,
+      "K": 4096,
+      "format": "TQ2_0",
+      "activation": "Q8_K",
+      "extreme_policy": "extrema",
+      "inverse_policy": "reciprocal"
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "Weights": "W",
+      "Activation": "X",
+      "Output": "Y",
+      "Grid": "grid",
+      "Signs": "signs",
+      "Codebook": "codebook",
+      "Scale": "scale",
+      "HalfBits": "f16_bits",
+      "Powers": "powers",
+      "Quantized": "Xq"
+    }
+  },
+  "affine": {
+    "source": "module:tilelang.weft.kernels.activation",
+    "symbol": "affine",
+    "constexprs": {
+      "N": 4096,
+      "block": 128,
+      "blocks_per_program": 32,
+      "cpu_num_threads": 1
+    },
+    "grid": [
+      1
+    ],
+    "num_cpu_threads": 1,
+    "arguments": {
+      "X": "X",
+      "Y": "Y"
     }
   },
   "rms_norm": {
@@ -3766,30 +3206,16 @@
       "M": 128,
       "N": 4096,
       "cpu_num_threads": 1,
-      "rows_per_program": 128,
-      "reduction_width": 4096,
-      "block": 32
+      "rows_per_program": 128
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 32,
-      "pipeline_depth": 1,
-      "unroll": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Output": "Y",
-      "Grid": "grid",
-      "Signs": "signs",
-      "Codebook": "codebook",
-      "Scale": "scale",
-      "HalfBits": "f16_bits",
-      "Powers": "powers"
+      "X": "X",
+      "Weight": "Weight",
+      "Y": "Y"
     }
   },
   "layer_norm": {
@@ -3799,50 +3225,40 @@
       "M": 128,
       "N": 4096,
       "cpu_num_threads": 1,
-      "rows_per_program": 128,
-      "reduction_width": 4096,
-      "block": 128
+      "rows_per_program": 128
     },
     "grid": [
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {},
     "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Output": "Y",
-      "Grid": "grid",
-      "Signs": "signs",
-      "Codebook": "codebook",
-      "Scale": "scale",
-      "HalfBits": "f16_bits",
-      "Powers": "powers"
+      "X": "X",
+      "Weight": "Weight",
+      "Y": "Y",
+      "Bias": "Bias"
     }
   },
   "rope_split": {
     "source": "module:tilelang.weft.kernels.attention",
-    "symbol": "rope_runtime",
+    "symbol": "rope",
     "constexprs": {
-      "pair_tile": 32,
-      "cpu_num_threads": 1
+      "M": 128,
+      "H": 32,
+      "P": 64,
+      "cpu_num_threads": 1,
+      "rows_per_program": 128,
+      "heads_per_program": 32
     },
     "grid": [
+      1,
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0,
-      "pointwise_issue_copies": 1
-    },
-    "arguments": {},
-    "toolchain": {
-      "cflags": [
-        "-fslp-vectorize"
-      ]
+    "arguments": {
+      "X": "X",
+      "Cos": "Cos",
+      "Sin": "Sin",
+      "Y": "Y"
     }
   },
   "softmax": {
@@ -3858,44 +3274,32 @@
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8
-    },
     "arguments": {
-      "Weights": "W",
-      "Activation": "X",
-      "Output": "Y",
-      "Grid": "grid",
-      "Signs": "signs",
-      "Codebook": "codebook",
-      "Scale": "scale",
-      "HalfBits": "f16_bits",
-      "Powers": "powers"
+      "X": "X",
+      "Y": "Y"
     }
   },
   "rope_full": {
     "source": "module:tilelang.weft.kernels.attention",
-    "symbol": "rope_runtime",
+    "symbol": "rope",
     "constexprs": {
-      "pair_tile": 32,
-      "cpu_num_threads": 1
+      "M": 128,
+      "H": 32,
+      "P": 64,
+      "cpu_num_threads": 1,
+      "rows_per_program": 128,
+      "heads_per_program": 32
     },
     "grid": [
+      1,
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 8,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0,
-      "pointwise_issue_copies": 1
-    },
-    "arguments": {},
-    "toolchain": {
-      "cflags": [
-        "-fslp-vectorize"
-      ]
+    "arguments": {
+      "X": "X",
+      "Cos": "Cos",
+      "Sin": "Sin",
+      "Y": "Y"
     }
   },
   "ime_centered": {
@@ -3915,16 +3319,11 @@
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "matrix_extension": "spacemit-ime1",
-      "lmul_eighths": 8,
-      "pipeline_depth": 1,
-      "unroll": 1,
-      "pointwise_issue_copies": 1,
-      "max_widening_combine_groups": 2,
-      "native_loop_alignment": 0
-    },
-    "arguments": {}
+    "arguments": {
+      "W": "W",
+      "Xq": "Xq",
+      "Y": "Y"
+    }
   },
   "ime_affine": {
     "source": "module:tilelang.weft.kernels.matrix",
@@ -3943,15 +3342,11 @@
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "matrix_extension": "spacemit-ime1",
-      "lmul_eighths": 32,
-      "pipeline_depth": 1,
-      "unroll": 1,
-      "pointwise_issue_copies": 1,
-      "max_widening_combine_groups": 2
-    },
-    "arguments": {}
+    "arguments": {
+      "W": "W",
+      "Xq": "Xq",
+      "Y": "Y"
+    }
   },
   "causal_attention": {
     "source": "module:tilelang.weft.kernels.attention",
@@ -3972,12 +3367,6 @@
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "lmul_eighths": 16,
-      "unroll": 1,
-      "pipeline_depth": 1,
-      "native_loop_alignment": 0
-    },
     "arguments": {
       "Query": "Q",
       "Key": "K",
@@ -4002,14 +3391,10 @@
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "matrix_extension": "spacemit-ime1"
-    },
-    "arguments": {},
-    "toolchain": {
-      "cflags": [
-        "-fslp-vectorize"
-      ]
+    "arguments": {
+      "W": "W",
+      "Xq": "Xq",
+      "Y": "Y"
     }
   },
   "ime_affine_decode": {
@@ -4029,14 +3414,10 @@
       1
     ],
     "num_cpu_threads": 1,
-    "backend_options": {
-      "matrix_extension": "spacemit-ime1"
-    },
-    "arguments": {},
-    "toolchain": {
-      "cflags": [
-        "-fslp-vectorize"
-      ]
+    "arguments": {
+      "W": "W",
+      "Xq": "Xq",
+      "Y": "Y"
     }
   }
 }
