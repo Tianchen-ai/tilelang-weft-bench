@@ -9,16 +9,23 @@ from pathlib import Path
 import platform
 from typing import Any
 
-from compilerinfra.performance import accuracy, check_protocol
+from compilerinfra.performance import accuracy, measurement_rows
 import pytest
 
+import tilelang_weft_bench
 from tilelang_weft_bench.compilerinfra_adapter import (
     MIN_TIMED_BATCH_MS,
+    _fallback_check_protocol,
+    _fallback_timed_receipt,
+    bench_describe,
+    bench_list,
     bind_homogeneous_cpus,
+    check_protocol,
     measure,
     pack_cimeas,
     resolve_clean_compiler,
     sample_adaptive_batches,
+    timed_receipt,
     unpack_and_verify_cimeas,
     validate_local_execution,
     validate_safe_output_path,
@@ -1092,6 +1099,323 @@ def test_standalone_weft_options_filtering_and_stateful_workload_reset(
     assert observed_kwargs[0]["invoke_batch_fn"] is None
     assert observed_kwargs[0]["reset_each_call"] is True
     assert callable(observed_kwargs[0]["reset_fn"])
+
+
+def test_performance_shims_timed_receipt_check_protocol_and_measurement_rows() -> None:
+    """Verify f4b0f9daeb36 timed_receipt & check_protocol shims and compatibility with measurement_rows."""
+    proto = {
+        "device": "cpu",
+        "pinned_cpus": [0, 1],
+        "threads": 2,
+        "warmup": 3,
+    }
+    ident_auto = {
+        "compilation_id": "cid_a",
+        "compiler_candidate": "base",
+        "structures": {"supply::panel-residency": "packed-l1-panel"},
+        "row_id": "r1",
+        "row_selection": "automatic",
+    }
+    ident_forced_dup = {
+        **ident_auto,
+        "row_selection": "forced",
+    }
+    ident_forced_other = {
+        **ident_auto,
+        "row_id": "r0",
+        "row_selection": "forced",
+    }
+
+    rec_auto = _fallback_timed_receipt(proto, ident_auto, [0.20, 0.18, 0.22])
+    assert rec_auto["protocol"] == proto
+    assert rec_auto["runtime_identity"] == ident_auto
+    assert rec_auto["samples_ms"] == [0.20, 0.18, 0.22]
+    assert rec_auto["median_ms"] == pytest.approx(0.20)
+
+    verdict_ok = _fallback_check_protocol(proto, rec_auto)
+    assert verdict_ok["comparable"] is True
+    assert verdict_ok["mismatches"] == []
+
+    # Also verify exported module-level timed_receipt / check_protocol round-trip
+    exported_rec = (
+        timed_receipt(
+            "inv_1",
+            {"runtime_identity": ident_auto, "artifact_sha256": "c" * 64},
+            [0.15, 0.16],
+            execution={**proto, "cpus": [0, 1]},
+        )
+        if timed_receipt is not _fallback_timed_receipt
+        else timed_receipt(proto, ident_auto, [0.15, 0.16])
+    )
+    assert check_protocol(proto, exported_rec)["comparable"] is True
+
+    # Invalid samples_ms rejected by timed_receipt and flagged by check_protocol
+    for bad_samples in ([], [0.0], [-0.1], [float("nan")], [float("inf")], [True]):
+        with pytest.raises(ValueError, match="positive finite"):
+            _fallback_timed_receipt(proto, ident_auto, bad_samples)
+        tampered = {**rec_auto, "samples_ms": bad_samples}
+        bad_verdict = _fallback_check_protocol(proto, tampered)
+        assert bad_verdict["comparable"] is False
+        assert any(m["field"] == "samples_ms" for m in bad_verdict["mismatches"])
+
+    # Mismatches on device, pinned_cpus, threads, warmup must each make comparable == False
+    for key, wrong_val in (
+        ("device", "cuda:0"),
+        ("pinned_cpus", [0, 2]),
+        ("threads", 4),
+        ("warmup", 1),
+    ):
+        mismatch_verdict = _fallback_check_protocol({**proto, key: wrong_val}, rec_auto)
+        assert mismatch_verdict["comparable"] is False
+        assert any(m["field"] == key for m in mismatch_verdict["mismatches"])
+
+    # Verify compatibility with compilerinfra.performance.measurement_rows(batch, split, family, receipts)
+    rec_dup = _fallback_timed_receipt(proto, ident_forced_dup, [0.19, 0.20])
+    rec_r0 = _fallback_timed_receipt(proto, ident_forced_other, [0.25, 0.24])
+    rows = measurement_rows(
+        "batch_gemm",
+        "holdout",
+        "supply::panel-residency",
+        [rec_auto, rec_dup, rec_r0],
+    )
+    assert [(r["candidate"], r["row_id"], r["samples_ms"]) for r in rows] == [
+        ("packed-l1-panel", "r1", [0.20, 0.18, 0.22]),
+        ("packed-l1-panel", "r0", [0.25, 0.24]),
+    ]
+
+
+def test_package_emitted_cimeas_unpack_and_git_local_version(tmp_path: Path) -> None:
+    """Verify 729b48e package_emitted headers (without configuration/compiler_candidate) and 2.0.0+git... versions."""
+    from compilerinfra.measured import package_emitted
+
+    live_target = "sg2044" if platform.machine() == "riscv64" else "x86-1t"
+    fake_lib = tmp_path / "libtilelang_weft.so"
+    fake_lib.write_bytes(b"ELF_STUB")
+    cfg = {"exits": {"weft": {"options": {"profile": live_target}}}}
+
+    c_src = """
+#include <stddef.h>
+
+void ci_affine_pkg(const float *X, float *Y, float scale, float bias) {
+  for (size_t i = 0; i < 257u; ++i) {
+    Y[i] = X[i] * scale + bias;
+  }
+}
+"""
+    payload = json.dumps(
+        {
+            "host.c": c_src,
+            "abi": {
+                "symbol": "ci_affine_pkg",
+                "declaration": "void ci_affine_pkg(const float *X, float *Y, float scale, float bias);",
+                "arguments": [
+                    {"name": "X", "kind": "pointer", "c_type": "const float *", "dtype": "f32", "encoding": "dense.f32", "shape": [257], "access": "read"},
+                    {"name": "Y", "kind": "pointer", "c_type": "float *", "dtype": "f32", "encoding": "dense.f32", "shape": [257], "access": "write"},
+                    {"name": "scale", "kind": "scalar", "c_type": "float", "dtype": "f32"},
+                    {"name": "bias", "kind": "scalar", "c_type": "float", "dtype": "f32"},
+                ],
+                "shape_parameters": [],
+            },
+        }
+    ).encode("utf-8")
+
+    # 1. Minimal package_emitted report: omits configuration, compiler_candidate, decisions, artifact_sha256, root_sha256
+    minimal_pkg = package_emitted(
+        {
+            "compilation_id": "cid_resumed_minimal",
+            "exit": "weft",
+            "numerical_permissions": {"fastmath": "contract", "denormal_mode": "ieee"},
+        },
+        payload,
+    )
+    minimal_file = tmp_path / "minimal_emitted.cimeas"
+    minimal_file.write_bytes(minimal_pkg)
+
+    hdr_min, body_min = unpack_and_verify_cimeas(
+        minimal_file,
+        library=fake_lib,
+        configuration=cfg,
+        expected_exit="weft",
+        compiler_factory=lambda lib, c: _MockCompiler(lib, c),
+    )
+    assert body_min == payload
+    assert hdr_min["compilation_id"] == "cid_resumed_minimal"
+    assert hdr_min["compiler_candidate"] == ""
+    assert hdr_min["decisions"] == []
+    assert hdr_min["configuration"] == cfg
+    assert hdr_min["artifact_sha256"] == hashlib.sha256(payload).hexdigest()
+
+    # 2. Trace report with identity, provenance product.version == "2.0.0+git5004f2f4", and fingerprint local version
+    git_fp = {"product": {"name": "tilelang_weft", "version": "2.0.0+git5004f2f4"}, "sha256": "a" * 64}
+    release_fp = {"product": {"name": "tilelang_weft", "version": "2.0.0"}, "sha256": "a" * 64}
+    trace_pkg = package_emitted(
+        {
+            "compilation_id": "cid_trace_gitver",
+            "exit": "weft",
+            "artifact_sha256": hashlib.sha256(payload).hexdigest(),
+            "root_sha256": _DUMMY_ROOT_SHA,
+            "numerical_permissions": {"fastmath": "none"},
+            "fingerprint": git_fp,
+            "identity": {
+                "compilation_id": "cid_trace_gitver",
+                "decisions": [{"family": "weft::vector-schedule", "structure": "vec_m1", "rows": ["0"]}],
+            },
+        },
+        payload,
+    )
+    trace_with_prov = json.loads(trace_pkg.split(b"\n", 2)[2][: int(trace_pkg.split(b"\n", 2)[1])])
+    trace_with_prov["provenance"] = {
+        "product": {"name": "tilelang_weft", "version": "2.0.0+git5004f2f4"},
+        "compilerinfra": {"version": "0.6.0+git5004f2f4"},
+        "fingerprint": git_fp,
+    }
+    enc_hdr = json.dumps(trace_with_prov).encode("utf-8")
+    trace_file = tmp_path / "trace_gitver.cimeas"
+    trace_file.write_bytes(b"CIMEAS1\n" + str(len(enc_hdr)).encode("ascii") + b"\n" + enc_hdr + payload)
+
+    res = measure(
+        {
+            "candidate": "scope_cand_01",
+            "library": str(fake_lib),
+            "configuration": cfg,
+            "artifact_file": str(trace_file),
+            "output_dir": str(tmp_path / "out_pkg_emitted"),
+            "workload": {
+                "op": "affine",
+                "shape": {"N": 257},
+                "split": "holdout",
+                "target": live_target,
+                "warmup": 1,
+                "samples": 2,
+            },
+            "_compiler_factory": lambda lib, c: _MockCompiler(lib, c, fingerprint=release_fp),
+            "_bind_cpus_hook": lambda _: None,
+        }
+    )
+    assert res["exit_code"] == 0
+    assert res["measurements"][0]["status"] == "passed"
+    assert res["measurements"][0]["runtime_identity"]["compiler_candidate"] == "scope_cand_01"
+
+
+def test_bench_list_and_bench_describe_and_scope_integration(tmp_path: Path) -> None:
+    """Verify bench_list & bench_describe on tilelang_weft_bench(.compilerinfra_adapter) and via compilerinfra-dev Scope."""
+    # Re-exports on top-level package
+    assert tilelang_weft_bench.bench_list is bench_list
+    assert tilelang_weft_bench.bench_describe is bench_describe
+
+    # Simulate both product.json exits (with device_kind) and older describe()['exits'] (omitting device_kind)
+    exits_without_dk = {
+        "weft": {
+            "name": "weft",
+            "at": "supply@allocated",
+            "description": "Native RISC-V and x86 CPU program",
+            "valid": True,
+        }
+    }
+    listed = bench_list(exits=exits_without_dk)
+    assert listed["count"] == 150
+    assert len(listed["workloads"]) == 150
+    assert listed["exits"]["weft"]["device_kind"] == "cpu"
+
+    proj_only = bench_list(family="projection", exit="weft", device_kind="cpu", exits=exits_without_dk)
+    assert 0 < proj_only["count"] < listed["count"]
+    assert all(w["family"] == "projection" for w in proj_only["workloads"])
+    assert all(w["device_kinds"] == ["cpu"] for w in proj_only["workloads"])
+    assert all(any(e["exit"] == "weft" for e in w["exits"]) for w in proj_only["workloads"])
+
+    cuda_filtered = bench_list(device_kind="cuda", exits=exits_without_dk)
+    assert cuda_filtered["count"] == 0
+    assert cuda_filtered["workloads"] == []
+
+    # Describe canonical workload & SplitCase ID
+    gemm_desc = bench_describe("gemm_f32", exits=exits_without_dk)
+    assert gemm_desc["name"] == "gemm_f32"
+    assert gemm_desc["family"] == "dense"
+    assert Path(gemm_desc["source_location"]["file"]).is_file()
+    assert gemm_desc["source_location"]["line"] >= 1
+    assert gemm_desc["device_kinds"] == ["cpu"]
+    assert "ggml" in gemm_desc["reference_implementations"]
+    assert gemm_desc["default_baseline"] == "ggml"
+    assert "cal_gemm_f32_128x256x256" in gemm_desc["splits"]["calibration"]
+    assert "holdout_gemm_f32_5x19x37" in gemm_desc["splits"]["holdout"]
+    assert "tilelang_weft_bench.suite_runner" in gemm_desc["reproduce"]
+
+    split_desc = bench_describe("holdout_gemm_f32_5x19x37", exits=exits_without_dk)
+    assert split_desc["name"] == "holdout_gemm_f32_5x19x37"
+    assert split_desc["operator"] == "gemm_f32"
+    assert split_desc["split"] == "holdout"
+    assert split_desc["shape"] == {"M": 5, "N": 19, "K": 37}
+    assert Path(split_desc["source_location"]["file"]).name == "splits.py"
+
+    with pytest.raises(KeyError, match="unknown workload"):
+        bench_describe("nonexistent_workload_xyz", exits=exits_without_dk)
+
+    # End-to-end integration with compilerinfra_dev.scope.Scope.bench_list & Scope.bench_describe
+    from compilerinfra_dev.scope import Scope
+
+    ws = tmp_path / "mock_product_ws"
+    (ws / "frontend" / "python").mkdir(parents=True)
+    (ws / "levels" / "algorithm" / "tile").mkdir(parents=True)
+    (ws / "exits" / "weft").mkdir(parents=True)
+    (ws / "runtime" / "weft").mkdir(parents=True)
+    (ws / "cmake").mkdir(parents=True)
+    for unit_dir in (
+        ws / "frontend" / "python",
+        ws / "levels" / "algorithm" / "tile",
+        ws / "exits" / "weft",
+        ws / "runtime" / "weft",
+    ):
+        (unit_dir / "CMakeLists.txt").write_text("# unit\n", encoding="utf-8")
+    (ws / "frontend" / "python" / "importer.py").write_text(
+        "def root_ir(value):\n    return b''\n",
+        encoding="utf-8",
+    )
+    (ws / "cmake" / "default.json").write_text("{}\n", encoding="utf-8")
+    (ws / "product.json").write_text(
+        json.dumps(
+            {
+                "name": "mock_tl_bench_probe",
+                "version": "2.0.0",
+                "compilerinfra": "0.6.0",
+                "levels": [{"name": "algorithm", "responsibility": "Tile ops"}],
+                "nodes": [
+                    {
+                        "name": "tile",
+                        "level": "algorithm",
+                        "parent": "entry",
+                        "contract": "Typed tile ops",
+                        "boundaries": ["imported"],
+                    }
+                ],
+                "exits": [
+                    {
+                        "name": "weft",
+                        "at": "tile@imported",
+                        "device_kind": "cpu",
+                        "description": "CPU exit",
+                        "boundaries": ["callable"],
+                    }
+                ],
+                "runtimes": ["weft"],
+                "frontend": {"language": "python", "entry": "importer:root_ir"},
+                "configuration": "cmake/default.json",
+                "build": {"configure_args": []},
+                "bench": {"package": "tilelang_weft_bench.compilerinfra_adapter"},
+                "install": {"python": "python3"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    scope = Scope(ws, tmp_path / "scope_out", None, "development")
+    try:
+        scope_listed = scope.bench_list()
+        assert scope_listed["count"] == 150
+        scope_desc = scope.bench_describe("q4_k_projection_decode")
+        assert scope_desc["name"] == "q4_k_projection_decode"
+        assert scope_desc["exits"][0]["exit"] == "weft"
+    finally:
+        scope.close()
+
 
 
 

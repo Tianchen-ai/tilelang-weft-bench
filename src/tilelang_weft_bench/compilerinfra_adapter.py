@@ -8,6 +8,7 @@ import ctypes
 import hashlib
 import json
 import math
+from numbers import Real
 import os
 from pathlib import Path
 import platform
@@ -18,14 +19,20 @@ import subprocess
 import tempfile
 import time
 from types import SimpleNamespace
-from typing import Any, Callable, Iterator, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 from uuid import uuid4
 
 from compilerinfra.measured import unpack as unpack_cimeas
-from compilerinfra.performance import check_protocol, measurement_rows, timed_receipt
+from compilerinfra.performance import accuracy, measurement_rows
 
-from .catalogs.profiles import TargetProfile, get_target_profile, normalize_target_name
-from .splits import get_split_case, resolve_split
+from .catalogs.profiles import (
+    SINGLE_THREAD_TARGETS,
+    TargetProfile,
+    get_target_profile,
+    normalize_target_name,
+    unified_binding,
+)
+from .splits import ALL_SPLIT_CASES, get_split_case, resolve_split
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
@@ -66,6 +73,195 @@ _CTYPE_BY_DTYPE: dict[str, Any] = {
     "u64": ctypes.c_uint64,
     "index": ctypes.c_size_t,
 }
+
+
+def _is_positive_finite_number(value: Any) -> bool:
+    return (
+        isinstance(value, Real)
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > 0
+    )
+
+
+def _validate_samples_ms(samples_ms: Iterable[Any]) -> list[float]:
+    if isinstance(samples_ms, (str, bytes, bytearray, Mapping)):
+        raise ValueError("samples_ms must be a sequence of positive finite numbers")
+    try:
+        raw_list = list(samples_ms)
+    except TypeError as exc:
+        raise ValueError("samples_ms must be an iterable of positive finite numbers") from exc
+    if not raw_list or not all(_is_positive_finite_number(x) for x in raw_list):
+        raise ValueError(
+            f"samples_ms must be a non-empty sequence of positive finite numbers, got {raw_list!r}"
+        )
+    return [float(x) for x in raw_list]
+
+
+def _fallback_timed_receipt(
+    protocol: Mapping[str, Any] | str,
+    runtime_identity: Mapping[str, Any],
+    samples_ms: Iterable[Any],
+    *,
+    execution: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a measurement receipt compatible with compilerinfra.performance.measurement_rows."""
+    normalized_samples = _validate_samples_ms(samples_ms)
+    if isinstance(protocol, str):
+        # Legacy 4-argument call: timed_receipt(invocation_id, selection, samples_ms, execution=...)
+        if not isinstance(runtime_identity, Mapping):
+            raise TypeError("selection must be a mapping")
+        ident_raw = runtime_identity.get("runtime_identity", runtime_identity)
+        if not isinstance(ident_raw, Mapping):
+            raise TypeError("selection['runtime_identity'] must be a mapping")
+        proto_dict = dict(execution) if isinstance(execution, Mapping) else {}
+        proto_dict.setdefault("sample_count", len(normalized_samples))
+        if "cpus" in proto_dict and "pinned_cpus" not in proto_dict:
+            proto_dict["pinned_cpus"] = list(proto_dict["cpus"])
+        out = {
+            "invocation_id": protocol,
+            "protocol": proto_dict,
+            "execution": dict(proto_dict),
+            "runtime_identity": dict(ident_raw),
+            "samples_ms": normalized_samples,
+            "median_ms": float(statistics.median(normalized_samples)),
+        }
+        if "artifact_sha256" in runtime_identity:
+            out["artifact_sha256"] = runtime_identity["artifact_sha256"]
+        return out
+
+    if not isinstance(protocol, Mapping):
+        raise TypeError("timed_receipt protocol must be a mapping")
+    if not isinstance(runtime_identity, Mapping):
+        raise TypeError("timed_receipt runtime_identity must be a mapping")
+    proto_out = dict(protocol)
+    if "cpus" in proto_out and "pinned_cpus" not in proto_out:
+        proto_out["pinned_cpus"] = list(proto_out["cpus"])
+    return {
+        "protocol": proto_out,
+        "runtime_identity": dict(runtime_identity),
+        "samples_ms": normalized_samples,
+        "median_ms": float(statistics.median(normalized_samples)),
+    }
+
+
+def _fallback_check_protocol(
+    protocol: Mapping[str, Any],
+    receipt: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Check device, pinned_cpus, threads, warmup, explicit protocol keys, and positive finite samples_ms."""
+    if not isinstance(protocol, Mapping) or not isinstance(receipt, Mapping):
+        return {
+            "comparable": False,
+            "status": "incomparable",
+            "mismatches": [
+                {
+                    "field": "protocol",
+                    "expected": "non-empty protocol and receipt mappings",
+                    "actual": None if protocol is None else type(protocol).__name__,
+                }
+            ],
+        }
+    active = {str(k): v for k, v in protocol.items() if v is not None}
+    if not active:
+        return {
+            "comparable": False,
+            "status": "incomparable",
+            "mismatches": [
+                {
+                    "field": "protocol",
+                    "expected": "at least one explicit protocol constraint",
+                    "actual": dict(protocol),
+                }
+            ],
+        }
+
+    mismatches: list[dict[str, Any]] = []
+    raw_samples = receipt.get("samples_ms")
+    if (
+        not isinstance(raw_samples, (list, tuple))
+        or not raw_samples
+        or not all(_is_positive_finite_number(x) for x in raw_samples)
+    ):
+        mismatches.append(
+            {
+                "field": "samples_ms",
+                "expected": "non-empty sequence of positive finite numbers",
+                "actual": raw_samples,
+            }
+        )
+
+    rec_proto = receipt.get("protocol") if isinstance(receipt.get("protocol"), Mapping) else {}
+    rec_exec = receipt.get("execution") if isinstance(receipt.get("execution"), Mapping) else {}
+    rec_ident = (
+        receipt.get("runtime_identity")
+        if isinstance(receipt.get("runtime_identity"), Mapping)
+        else {}
+    )
+    if not rec_proto and not rec_exec and not rec_ident:
+        mismatches.append(
+            {
+                "field": "receipt",
+                "expected": "protocol, execution, or runtime_identity metadata",
+                "actual": None,
+            }
+        )
+
+    def _lookup_actual(field_name: str) -> tuple[bool, Any]:
+        for src in (rec_proto, rec_exec, rec_ident, receipt):
+            if field_name in src:
+                return True, src[field_name]
+        if field_name == "pinned_cpus":
+            for src in (rec_proto, rec_exec):
+                if "cpus" in src:
+                    return True, src["cpus"]
+        elif field_name == "cpus":
+            for src in (rec_proto, rec_exec):
+                if "pinned_cpus" in src:
+                    return True, src["pinned_cpus"]
+        elif field_name == "sample_count" and isinstance(raw_samples, (list, tuple)):
+            return True, len(raw_samples)
+        return False, None
+
+    checked_fields = list(
+        dict.fromkeys([
+            *(k for k in ("device", "pinned_cpus", "threads", "warmup") if k in active),
+            *active.keys(),
+        ])
+    )
+    for key in checked_fields:
+        expected = active[key]
+        found, actual = _lookup_actual(key)
+        if key in ("pinned_cpus", "cpus") and isinstance(expected, (list, tuple)):
+            expected_norm: Any = list(expected)
+            actual_norm: Any = list(actual) if isinstance(actual, (list, tuple)) else actual
+        else:
+            expected_norm = expected
+            actual_norm = actual
+        if not found or actual_norm != expected_norm:
+            mismatches.append(
+                {
+                    "field": key,
+                    "expected": expected,
+                    "actual": actual,
+                }
+            )
+
+    return {
+        "comparable": not mismatches,
+        "status": "comparable" if not mismatches else "incomparable",
+        "mismatches": mismatches,
+    }
+
+
+try:
+    from compilerinfra.performance import check_protocol, timed_receipt  # type: ignore[attr-defined]
+
+    _HAS_NATIVE_TIMED_RECEIPT = True
+except ImportError:
+    timed_receipt = _fallback_timed_receipt
+    check_protocol = _fallback_check_protocol
+    _HAS_NATIVE_TIMED_RECEIPT = False
 
 
 def pack_cimeas(header: Mapping[str, Any], payload: bytes) -> bytes:
@@ -416,6 +612,31 @@ def prepare_omp_shim(
     return shim_dir, env_out, ldflags
 
 
+def _strip_local_version(ver: Any) -> Any:
+    if isinstance(ver, str) and "+" in ver:
+        return ver.split("+", 1)[0]
+    return ver
+
+
+def _normalize_fingerprint_for_compare(fp: Any) -> Any:
+    if not isinstance(fp, Mapping):
+        return fp
+    normalized: dict[str, Any] = {}
+    for k, v in fp.items():
+        if k == "version":
+            normalized[k] = _strip_local_version(v)
+        elif k == "product" and isinstance(v, Mapping):
+            prod_copy = dict(v)
+            if "version" in prod_copy:
+                prod_copy["version"] = _strip_local_version(prod_copy["version"])
+            normalized[k] = prod_copy
+        elif isinstance(v, Mapping):
+            normalized[k] = dict(v)
+        else:
+            normalized[k] = v
+    return normalized
+
+
 def unpack_and_verify_cimeas(
     artifact_file: Path | str,
     *,
@@ -425,29 +646,39 @@ def unpack_and_verify_cimeas(
     expected_root_sha256: str | None = None,
     compiler_factory: Callable[..., Any] | None = None,
 ) -> tuple[dict[str, Any], bytes]:
-    """Unpack a CIMEAS1 package and verify SHA-256, exit, root_sha256, configuration, and fingerprint."""
+    """Unpack a CIMEAS1 or package_emitted artifact and verify digest, exit, and optional metadata."""
     contents = Path(artifact_file).read_bytes()
     header, payload = unpack_cimeas(contents)
 
     required_keys = {
         "compilation_id",
-        "compiler_candidate",
-        "artifact_sha256",
         "package_sha256",
-        "root_sha256",
         "exit",
-        "configuration",
-        "fingerprint",
-        "decisions",
     }
     missing = sorted(required_keys - header.keys())
     if missing:
         raise ValueError(f"measured artifact header missing required keys: {missing}")
 
-    for sha_key in ("artifact_sha256", "package_sha256", "root_sha256"):
-        value = header.get(sha_key)
-        if not isinstance(value, str) or not _HEX64_RE.fullmatch(value):
-            raise ValueError(f"invalid {sha_key} in measured artifact header: {value!r}")
+    if not isinstance(header["compilation_id"], str) or not header["compilation_id"]:
+        raise ValueError("measured artifact header has empty compilation_id")
+
+    pkg_sha = header.get("package_sha256")
+    if not isinstance(pkg_sha, str) or not _HEX64_RE.fullmatch(pkg_sha):
+        raise ValueError(f"invalid package_sha256 in measured artifact header: {pkg_sha!r}")
+
+    art_sha = header.get("artifact_sha256")
+    if art_sha not in (None, ""):
+        if not isinstance(art_sha, str) or not _HEX64_RE.fullmatch(art_sha):
+            raise ValueError(f"invalid artifact_sha256 in measured artifact header: {art_sha!r}")
+    else:
+        header["artifact_sha256"] = hashlib.sha256(payload).hexdigest()
+
+    root_sha = header.get("root_sha256")
+    if root_sha not in (None, ""):
+        if not isinstance(root_sha, str) or not _HEX64_RE.fullmatch(root_sha):
+            raise ValueError(f"invalid root_sha256 in measured artifact header: {root_sha!r}")
+    else:
+        header.setdefault("root_sha256", "")
 
     if not isinstance(header["exit"], str) or not header["exit"]:
         raise ValueError("measured artifact header has empty exit")
@@ -455,15 +686,41 @@ def unpack_and_verify_cimeas(
         raise ValueError(
             f"measured artifact exit {header['exit']!r} differs from expected {expected_exit!r}"
         )
-    if expected_root_sha256 is not None and header["root_sha256"] != expected_root_sha256:
+    if expected_root_sha256 is not None and header.get("root_sha256") != expected_root_sha256:
         raise ValueError(
-            f"measured artifact root_sha256 {header['root_sha256']!r} differs from "
+            f"measured artifact root_sha256 {header.get('root_sha256')!r} differs from "
             f"expected {expected_root_sha256!r}"
         )
-    if not isinstance(header["configuration"], dict):
+
+    if "compiler_candidate" in header and header["compiler_candidate"] is not None:
+        if not isinstance(header["compiler_candidate"], str):
+            raise ValueError("measured artifact header compiler_candidate must be a string")
+    else:
+        header["compiler_candidate"] = ""
+
+    if "decisions" in header and header["decisions"] is not None:
+        if not isinstance(header["decisions"], list):
+            raise ValueError("measured artifact header decisions must be a JSON list")
+    else:
+        header["decisions"] = []
+
+    if "numerical_permissions" in header and header["numerical_permissions"] is not None:
+        if not isinstance(header["numerical_permissions"], dict):
+            raise ValueError(
+                "measured artifact header numerical_permissions must be a JSON object"
+            )
+
+    if "provenance" in header and header["provenance"] is not None:
+        if not isinstance(header["provenance"], dict):
+            raise ValueError("measured artifact header provenance must be a JSON object")
+
+    has_header_config = "configuration" in header and header["configuration"] is not None
+    if has_header_config and not isinstance(header["configuration"], dict):
         raise ValueError("measured artifact header configuration must be a JSON object")
-    if not isinstance(header["decisions"], list):
-        raise ValueError("measured artifact header decisions must be a JSON list")
+
+    has_header_fp = "fingerprint" in header and header["fingerprint"] is not None
+    if has_header_fp and not isinstance(header["fingerprint"], dict):
+        raise ValueError("measured artifact header fingerprint must be a JSON object")
 
     if library is not None:
         if compiler_factory is None:
@@ -474,18 +731,31 @@ def unpack_and_verify_cimeas(
             raise ValueError(
                 f"measured artifact exit {header['exit']!r} is not present in installed compiler library"
             )
-        if header["fingerprint"] != desc.get("fingerprint"):
+        desc_fp = desc.get("fingerprint")
+        if (
+            has_header_fp
+            and header["fingerprint"]
+            and isinstance(desc_fp, Mapping)
+            and desc_fp
+            and _normalize_fingerprint_for_compare(header["fingerprint"])
+            != _normalize_fingerprint_for_compare(desc_fp)
+        ):
             raise ValueError(
                 "measured artifact fingerprint differs from installed compiler library"
             )
-        if header["configuration"] != desc.get("configuration"):
+        if has_header_config and header["configuration"] != desc.get("configuration"):
             raise ValueError(
                 "measured artifact effective configuration differs from compiler candidate"
             )
-    elif configuration is not None and dict(configuration) != header["configuration"]:
-        raise ValueError(
-            "measured artifact configuration differs from requested candidate configuration"
-        )
+        if not has_header_config and isinstance(desc.get("configuration"), Mapping):
+            header["configuration"] = dict(desc["configuration"])
+    elif configuration is not None:
+        if has_header_config and dict(configuration) != header["configuration"]:
+            raise ValueError(
+                "measured artifact configuration differs from requested candidate configuration"
+            )
+        if not has_header_config:
+            header["configuration"] = dict(configuration)
 
     return header, payload
 
@@ -1759,7 +2029,7 @@ def append_v3_records(
     else:
         doc = {"version": 3, "compilations": [], "rows": []}
 
-    new_rows = measurement_rows(batch, split, family, receipts, protocol=dict(protocol))
+    new_rows = measurement_rows(batch, split, family, receipts)
 
     if prediction is not None and default_prediction is not None:
         comp_entry = {
@@ -1898,6 +2168,7 @@ def measure(request: Mapping[str, Any]) -> dict[str, Any]:
         "device": "cpu",
         "target": profile.name,
         "cpus": list(pinned_cpus),
+        "pinned_cpus": list(pinned_cpus),
         "threads": threads,
         "warmup": warmup,
         "sample_count": samples,
@@ -2003,7 +2274,8 @@ def measure(request: Mapping[str, Any]) -> dict[str, Any]:
 
                 runtime_identity = {
                     "compilation_id": header["compilation_id"],
-                    "compiler_candidate": header["compiler_candidate"],
+                    "compiler_candidate": header.get("compiler_candidate")
+                    or str(request.get("candidate") or ""),
                     "package_sha256": header["package_sha256"],
                     "structures": dict(structures),
                     "row_id": rid,
@@ -2011,16 +2283,23 @@ def measure(request: Mapping[str, Any]) -> dict[str, Any]:
                     "exit": header["exit"],
                     "target": profile.name,
                 }
-                selection = {
-                    "runtime_identity": runtime_identity,
-                    "artifact_sha256": header["artifact_sha256"],
-                }
-                receipt = timed_receipt(
-                    uuid4().hex,
-                    selection,
-                    timing["samples_ms"],
-                    execution=protocol_execution,
-                )
+                if _HAS_NATIVE_TIMED_RECEIPT:
+                    selection = {
+                        "runtime_identity": runtime_identity,
+                        "artifact_sha256": header["artifact_sha256"],
+                    }
+                    receipt = timed_receipt(
+                        uuid4().hex,
+                        selection,
+                        timing["samples_ms"],
+                        execution=protocol_execution,
+                    )
+                else:
+                    receipt = timed_receipt(
+                        protocol,
+                        runtime_identity,
+                        timing["samples_ms"],
+                    )
                 verdict = check_protocol(protocol, receipt)
                 if not verdict["comparable"]:
                     raise ValueError(
@@ -2065,7 +2344,7 @@ def measure(request: Mapping[str, Any]) -> dict[str, Any]:
 
     rows_out: list[dict[str, Any]] = []
     if family is not None and forced_only_row is None:
-        rows_out = measurement_rows(batch, split, family, receipts, protocol=protocol)
+        rows_out = measurement_rows(batch, split, family, receipts)
 
     records_file = workload.get("records_file") or request.get("records_file")
     if records_file and family is not None and forced_only_row is None:
@@ -2101,3 +2380,303 @@ def measure(request: Mapping[str, Any]) -> dict[str, Any]:
         json.dumps(summary, indent=2) + "\n", encoding="utf-8"
     )
     return summary
+
+
+_BENCH_EXIT_PREFIX = "tilelang-v2:"
+_BENCH_COMPILER_PREFIXES = ("tilelang-v2:", "tilelang:")
+_SUITE_REGISTRY_CACHE: tuple[Any, dict[str, dict[str, Any]], dict[str, tuple[str, int]]] | None = None
+
+
+def _scan_json_key_lines(json_path: Path) -> dict[str, int]:
+    key_re = re.compile(r'^\s{2}"([^"]+)"\s*:\s*\{')
+    lines: dict[str, int] = {}
+    for lineno, text in enumerate(json_path.read_text(encoding="utf-8").splitlines(), start=1):
+        m = key_re.match(text)
+        if m and m.group(1) not in lines:
+            lines[m.group(1)] = lineno
+    return lines
+
+
+def _scan_split_case_lines(splits_path: Path) -> dict[str, int]:
+    id_re = re.compile(r'^\s*"((?:cal|holdout)_[A-Za-z0-9_]+)"\s*,')
+    lines: dict[str, int] = {}
+    for lineno, text in enumerate(splits_path.read_text(encoding="utf-8").splitlines(), start=1):
+        m = id_re.match(text)
+        if m and m.group(1) not in lines:
+            lines[m.group(1)] = lineno
+    return lines
+
+
+def _get_suite_registry_bundle() -> tuple[Any, dict[str, dict[str, Any]], dict[str, tuple[str, int]]]:
+    """Lazily build the declarative SuiteRegistry without importing compiler or device SDKs."""
+    global _SUITE_REGISTRY_CACHE
+    if _SUITE_REGISTRY_CACHE is not None:
+        return _SUITE_REGISTRY_CACHE
+
+    from compilerinfra_bench import (
+        ProviderClaim,
+        ProviderRegistry,
+        ReferenceProvider,
+        SuiteRegistry,
+    )
+    from weft_bench.operators import get as get_operator
+    from weft_bench.workloads import configured_workload
+
+    from .catalogs import ROOT as CATALOGS_ROOT, target_catalog, target_names
+
+    providers = ProviderRegistry(
+        providers=(
+            ReferenceProvider(
+                name="ggml",
+                description="GGML CPU quantized and dense operator reference kernels.",
+                category="library",
+                claims=(
+                    ProviderClaim(
+                        tag="ref:ggml",
+                        implementation="ggml",
+                        device_kinds=("cpu",),
+                        prepare=lambda case, target, executor: None,
+                        description="GGML native C/C++ reference implementation on CPU.",
+                    ),
+                ),
+            ),
+            ReferenceProvider(
+                name="onednn",
+                description="oneDNN CPU BF16/FP32 matrix multiplication reference.",
+                category="library",
+                claims=(
+                    ProviderClaim(
+                        tag="ref:onednn",
+                        implementation="onednn",
+                        device_kinds=("cpu",),
+                        prepare=lambda case, target, executor: None,
+                        description="oneDNN native reference implementation on CPU.",
+                    ),
+                ),
+            ),
+        )
+    )
+    registry = SuiteRegistry(providers=providers)
+
+    source_locations: dict[str, tuple[str, int]] = {}
+    search_order = ("x86-1t", *(t for t in SINGLE_THREAD_TARGETS if t != "x86-1t"))
+    for target in search_order:
+        target_json = (CATALOGS_ROOT / "targets" / f"{target}.json").resolve()
+        if not target_json.is_file():
+            continue
+        for case_name, lineno in _scan_json_key_lines(target_json).items():
+            source_locations.setdefault(case_name, (str(target_json), lineno))
+
+    profiles_file = str((CATALOGS_ROOT / "profiles.py").resolve())
+    splits_path = (Path(__file__).resolve().parent / "splits.py").resolve()
+    split_line_map = _scan_split_case_lines(splits_path)
+    split_locations: dict[str, tuple[str, int]] = {
+        sc.id: (str(splits_path), split_line_map.get(sc.id, 1))
+        for sc in ALL_SPLIT_CASES
+    }
+
+    splits_by_op: dict[str, dict[str, list[str]]] = {}
+    for sc in ALL_SPLIT_CASES:
+        bucket = splits_by_op.setdefault(sc.op, {"calibration": [], "holdout": []})
+        bucket[sc.split].append(sc.id)
+
+    targets_by_case: dict[str, list[str]] = {}
+    refs_by_case: dict[str, list[str]] = {}
+    ordered_cases: list[str] = []
+    for target in target_names():
+        cat = target_catalog(target)
+        for case_name, rec in cat["cases"].items():
+            if case_name not in targets_by_case:
+                ordered_cases.append(case_name)
+                targets_by_case[case_name] = []
+                refs_by_case[case_name] = []
+            targets_by_case[case_name].append(target)
+            ref_name = rec.get("reference")
+            if isinstance(ref_name, str) and ref_name and ref_name not in refs_by_case[case_name]:
+                refs_by_case[case_name].append(ref_name)
+
+    extra_by_case: dict[str, dict[str, Any]] = {}
+    for case_name in sorted(ordered_cases):
+        case_obj = get_operator(case_name)
+        wl = configured_workload(case_obj, {})
+        refs = refs_by_case[case_name]
+        tags = (f"family:{case_obj.family}", *(f"ref:{r}" for r in refs))
+        src_file, src_line = source_locations.get(case_name, (profiles_file, 1))
+        supported_targets = sorted(targets_by_case[case_name])
+        primary_target = "x86-1t" if "x86-1t" in supported_targets else supported_targets[0]
+        sample_binding = unified_binding(
+            case_name,
+            dict(case_obj.shape),
+            get_target_profile(primary_target),
+        )
+        registry.register(
+            name=case_name,
+            family=case_obj.family,
+            factory="weft_bench.operators:get",
+            argument=case_name,
+            implementations=(f"{_BENCH_EXIT_PREFIX}weft", *refs),
+            tags=tags,
+            oracle=str(wl.correctness),
+            default_baseline=refs[0] if refs else None,
+            source_file=src_file,
+            source_line=src_line,
+        )
+        extra_by_case[case_name] = {
+            "shape": dict(case_obj.shape),
+            "dtype": case_obj.dtype,
+            "targets": supported_targets,
+            "kernel_binding": {
+                "source": sample_binding["source"],
+                "symbol": sample_binding["symbol"],
+            },
+            "splits": splits_by_op.get(case_name, {"calibration": [], "holdout": []}),
+            "reproduce": (
+                f"python -m tilelang_weft_bench.suite_runner suite "
+                f"--target {primary_target} --cases {case_name} --output-dir <output_dir>"
+            ),
+        }
+
+    _SUITE_REGISTRY_CACHE = (registry, extra_by_case, split_locations)
+    return _SUITE_REGISTRY_CACHE
+
+
+def _normalize_bench_exits(exits: Any) -> dict[str, Any]:
+    """Parse product exits mapping into ExitSpec entries, defaulting exits/weft device_kind to cpu."""
+    from compilerinfra_bench import ExitSpec, discover_product_exits, parse_exits_mapping
+
+    default_weft_spec = ExitSpec(
+        name="weft",
+        device_kind="cpu",
+        at="supply@allocated",
+        description="Native RISC-V (RVV/IME/BF16) and x86 (AVX-512/AMX) CPU program via Weft Core 0.2",
+        valid=True,
+    )
+    if exits is None:
+        try:
+            discovered = discover_product_exits("tilelang_weft")
+            if discovered:
+                return discovered
+        except Exception:
+            pass
+        return {"weft": default_weft_spec}
+
+    if isinstance(exits, Mapping):
+        if exits and all(isinstance(v, ExitSpec) for v in exits.values()):
+            return {str(k): v for k, v in exits.items()}
+        patched_map: dict[str, dict[str, Any]] = {}
+        for k, v in exits.items():
+            if not isinstance(v, Mapping):
+                continue
+            item = dict(v)
+            if str(k) == "weft" and not str(item.get("device_kind") or "").strip():
+                item["device_kind"] = "cpu"
+            patched_map[str(k)] = item
+        return parse_exits_mapping(patched_map, origin="bench_query")
+
+    if isinstance(exits, Sequence) and not isinstance(exits, (str, bytes, bytearray)):
+        patched_list: list[dict[str, Any]] = []
+        for entry in exits:
+            if not isinstance(entry, Mapping):
+                continue
+            item = dict(entry)
+            if item.get("name") == "weft" and not str(item.get("device_kind") or "").strip():
+                item["device_kind"] = "cpu"
+            patched_list.append(item)
+        return parse_exits_mapping(patched_list, origin="bench_query")
+
+    raise TypeError(f"exits must be a mapping, sequence, or None; got {type(exits).__name__}")
+
+
+def bench_list(
+    family: str | None = None,
+    exit: str | None = None,
+    device_kind: str | None = None,
+    *,
+    exits: Any = None,
+) -> dict[str, Any]:
+    """List TileLang-Weft 2.0 Bench workloads joined with declared product exits and device kinds."""
+    registry, extra_by_case, _ = _get_suite_registry_bundle()
+    parsed_exits = _normalize_bench_exits(exits)
+    raw_rows = registry.list_entries(
+        exits=parsed_exits,
+        family=family,
+        exit_filter=exit,
+        device_kind=device_kind,
+        exit_prefix=_BENCH_EXIT_PREFIX,
+        compiler_prefixes=_BENCH_COMPILER_PREFIXES,
+    )
+    workloads = [{**row, **extra_by_case[row["name"]]} for row in raw_rows]
+    return {
+        "count": len(workloads),
+        "exits": {
+            ex_name: {
+                "device_kind": spec.device_kind,
+                "at": spec.at,
+                "description": spec.description,
+                "valid": spec.valid,
+            }
+            for ex_name, spec in parsed_exits.items()
+        },
+        "filters": {
+            "family": family,
+            "exit": exit,
+            "device_kind": device_kind,
+        },
+        "workloads": workloads,
+    }
+
+
+def bench_describe(
+    workload: str,
+    *,
+    exits: Any = None,
+) -> dict[str, Any]:
+    """Describe a TileLang-Weft 2.0 workload's source file:line, exits, devices, references, and reproducer."""
+    if not isinstance(workload, str) or not workload.strip():
+        raise ValueError("workload must be a non-empty string")
+    name = workload.strip()
+    registry, extra_by_case, split_locations = _get_suite_registry_bundle()
+    parsed_exits = _normalize_bench_exits(exits)
+
+    if name in registry:
+        base_row = registry.describe_entry(
+            name,
+            exits=parsed_exits,
+            exit_prefix=_BENCH_EXIT_PREFIX,
+            compiler_prefixes=_BENCH_COMPILER_PREFIXES,
+        )
+        return {**base_row, **extra_by_case[name]}
+
+    if name in split_locations:
+        sc = get_split_case(name)
+        base_row = registry.describe_entry(
+            sc.op,
+            exits=parsed_exits,
+            exit_prefix=_BENCH_EXIT_PREFIX,
+            compiler_prefixes=_BENCH_COMPILER_PREFIXES,
+        )
+        src_file, src_line = split_locations[name]
+        primary_target = "x86-1t" if "x86-1t" in sc.targets else sc.targets[0]
+        sample_binding = unified_binding(sc.op, dict(sc.shape), get_target_profile(primary_target))
+        return {
+            **base_row,
+            **extra_by_case[sc.op],
+            "name": sc.id,
+            "operator": sc.op,
+            "split": sc.split,
+            "seed": sc.seed,
+            "rationale": sc.rationale,
+            "shape": dict(sc.shape),
+            "targets": list(sc.targets),
+            "source_location": {"file": src_file, "line": src_line},
+            "kernel_binding": {
+                "source": sample_binding["source"],
+                "symbol": sample_binding["symbol"],
+            },
+            "reproduce": (
+                f"python -m tilelang_weft_bench.suite_runner model-accuracy "
+                f"--target {primary_target} --splits {sc.split} --cases {sc.id} --output-dir <output_dir>"
+            ),
+        }
+
+    raise KeyError(f"unknown workload: {name}")
